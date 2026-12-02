@@ -62,6 +62,50 @@ QUALITY_HEIGHT_MAP: dict[str, int | None] = {
 }
 
 COOKIES_NONE = "Без cookies"
+
+
+def resolve_cookies_browser_arg(browser_name: str) -> str:
+    """
+    Повертає значення для прапорця `--cookies-from-browser`.
+    Для Opera на Windows автоматично обирає найсвіжіший профіль між Opera GX Stable та Opera Stable.
+    """
+    name = (browser_name or "").strip().lower()
+    if name != "opera":
+        return name
+    appdata = os.environ.get("APPDATA", "").strip()
+    if not appdata:
+        return "opera"
+    opera_root = Path(appdata) / "Opera Software"
+    gx_dir = opera_root / "Opera GX Stable"
+    std_dir = opera_root / "Opera Stable"
+
+    def _latest_cookies_mtime(profile_dir: Path) -> float | None:
+        if not profile_dir.is_dir():
+            return None
+        candidates = (
+            profile_dir / "Default" / "Network" / "Cookies",
+            profile_dir / "Network" / "Cookies",
+            profile_dir / "Default" / "Cookies",
+            profile_dir / "Cookies",
+        )
+        mtimes = [p.stat().st_mtime for p in candidates if p.is_file()]
+        return max(mtimes) if mtimes else 0.0
+
+    gx_mtime = _latest_cookies_mtime(gx_dir)
+    std_mtime = _latest_cookies_mtime(std_dir)
+    if gx_mtime is not None and (std_mtime is None or gx_mtime >= std_mtime):
+        return f"opera:{gx_dir}"
+    return "opera"
+
+
+def build_cookies_args(cookies_browser: str, cookies_file: str) -> list[str]:
+    """Повертає прапорці cookies: пріоритет за локальним файлом cookies.txt."""
+    c_file = (cookies_file or "").strip()
+    if c_file and os.path.isfile(c_file):
+        return ["--cookies", c_file]
+    if cookies_browser and cookies_browser != COOKIES_NONE and cookies_browser.strip().lower() != "edge":
+        return ["--cookies-from-browser", resolve_cookies_browser_arg(cookies_browser)]
+    return []
 TEMPLATE_TITLE = "Назва"
 TEMPLATE_AUTHOR_TITLE = "Автор — Назва"
 TEMPLATE_DATE_TITLE = "Дата — Назва"
@@ -1308,10 +1352,7 @@ class StandaloneDownloadManager:
 
         tmp_gal = Path(tempfile.mkdtemp(prefix=f"yoinkdl_hgal_{os.getpid()}_"))
         cmd = [str(gdl_exe), "--no-colors", "-D", str(tmp_gal), "--range", "1-50"]
-        if c_file and os.path.isfile(c_file):
-            cmd.extend(["--cookies", c_file])
-        elif c_browser and c_browser != COOKIES_NONE:
-            cmd.extend(["--cookies-from-browser", c_browser.lower()])
+        cmd.extend(build_cookies_args(c_browser, c_file))
         cmd.append(url)
 
         proc: subprocess.Popen | None = None
@@ -1505,10 +1546,7 @@ class StandaloneDownloadManager:
 
         c_file = str(cfg.get("cookies_file") or "").strip()
         c_browser = str(cfg.get("cookies_browser") or COOKIES_NONE).strip()
-        if c_file and os.path.isfile(c_file):
-            cmd.extend(["--cookies", c_file])
-        elif c_browser and c_browser != COOKIES_NONE:
-            cmd.extend(["--cookies-from-browser", c_browser.lower()])
+        cmd.extend(build_cookies_args(c_browser, c_file))
 
         if sponsorblock:
             cmd.extend(["--sponsorblock-remove", "sponsor,selfpromo"])

@@ -108,8 +108,8 @@ YTDLP_RELEASE_URL = (
 MAX_HISTORY_ITEMS = 15
 
 CHROME_COOKIE_LOCK_HINT = (
-    "Chrome відкритий і блокує базу cookies. "
-    "Закрийте Chrome або оберіть файл cookies.txt у «Додатково ▾»"
+    "Браузер (Chrome / Opera) відкритий і блокує базу cookies. "
+    "Закрийте браузер або оберіть файл cookies.txt у «Додатково ▾»"
 )
 
 # Палітра темної теми
@@ -171,7 +171,7 @@ CLIP_OUT_10MB = "Стиснути ≤ 10 МБ"
 CLIP_OUT_OPTIONS = [CLIP_OUT_MP4, CLIP_OUT_GIF, CLIP_OUT_10MB]
 
 COOKIES_NONE = "Без cookies"
-COOKIES_OPTIONS = [COOKIES_NONE, "Chrome", "Edge", "Firefox"]
+COOKIES_OPTIONS = [COOKIES_NONE, "Chrome", "Opera", "Firefox"]
 
 TEMPLATE_TITLE = "Назва"
 TEMPLATE_AUTHOR_TITLE = "Автор — Назва"
@@ -845,6 +845,51 @@ def derive_gallery_folder_name(
     return (safe[:110] if safe else "Gallery").strip(" .") or "Gallery"
 
 
+def resolve_cookies_browser_arg(browser_name: str) -> str:
+    """
+    Повертає значення для прапорця `--cookies-from-browser`.
+    Для Opera на Windows автоматично обирає найсвіжіший профіль між Opera GX Stable та Opera Stable,
+    оскільки yt-dlp за замовчуванням перевіряє лише Opera Stable.
+    """
+    name = (browser_name or "").strip().lower()
+    if name != "opera":
+        return name
+    appdata = os.environ.get("APPDATA", "").strip()
+    if not appdata:
+        return "opera"
+    opera_root = Path(appdata) / "Opera Software"
+    gx_dir = opera_root / "Opera GX Stable"
+    std_dir = opera_root / "Opera Stable"
+
+    def _latest_cookies_mtime(profile_dir: Path) -> float | None:
+        if not profile_dir.is_dir():
+            return None
+        candidates = (
+            profile_dir / "Default" / "Network" / "Cookies",
+            profile_dir / "Network" / "Cookies",
+            profile_dir / "Default" / "Cookies",
+            profile_dir / "Cookies",
+        )
+        mtimes = [p.stat().st_mtime for p in candidates if p.is_file()]
+        return max(mtimes) if mtimes else 0.0
+
+    gx_mtime = _latest_cookies_mtime(gx_dir)
+    std_mtime = _latest_cookies_mtime(std_dir)
+    if gx_mtime is not None and (std_mtime is None or gx_mtime >= std_mtime):
+        return f"opera:{gx_dir}"
+    return "opera"
+
+
+def build_cookies_args(cookies_browser: str, cookies_file: str) -> list[str]:
+    """Повертає прапорці cookies: пріоритет за локальним файлом cookies.txt."""
+    c_file = (cookies_file or "").strip()
+    if c_file and os.path.isfile(c_file):
+        return ["--cookies", c_file]
+    if cookies_browser and cookies_browser != COOKIES_NONE and cookies_browser.strip().lower() != "edge":
+        return ["--cookies-from-browser", resolve_cookies_browser_arg(cookies_browser)]
+    return []
+
+
 def build_gallery_dl_command(
     gdl_exe: Path,
     url: str,
@@ -863,10 +908,7 @@ def build_gallery_dl_command(
     ]
     if not allow_playlist:
         cmd.extend(["--range", "1-50"])
-    if cookies_file and os.path.isfile(cookies_file):
-        cmd.extend(["--cookies", cookies_file])
-    elif cookies_browser and cookies_browser != COOKIES_NONE:
-        cmd.extend(["--cookies-from-browser", cookies_browser.lower()])
+    cmd.extend(build_cookies_args(cookies_browser, cookies_file))
     cmd.append(url)
     return cmd
 
@@ -1748,7 +1790,7 @@ def is_log_error_message(message: str) -> bool:
     return (
         "error:" in low
         or "не вдалося" in low
-        or "chrome відкритий і блокує" in low
+        or "відкритий і блокує" in low
     )
 
 
@@ -1761,16 +1803,6 @@ def compute_centered_side_padding(
     if logical_width <= max_content_width + min_pad * 2:
         return min_pad
     return max(min_pad, (logical_width - max_content_width) // 2)
-
-
-def build_cookies_args(cookies_browser: str, cookies_file: str) -> list[str]:
-    """Повертає прапорці cookies: пріоритет за локальним файлом cookies.txt."""
-    c_file = (cookies_file or "").strip()
-    if c_file and os.path.isfile(c_file):
-        return ["--cookies", c_file]
-    if cookies_browser and cookies_browser != COOKIES_NONE:
-        return ["--cookies-from-browser", cookies_browser.lower()]
-    return []
 
 
 def safe_atomic_replace(
@@ -7339,7 +7371,7 @@ class YoinkDLApp(ctk.CTk):
 
         self._create_help_badge(
             row0_right,
-            "Використовуйте експортований файл cookies.txt, коли браузер Chrome відкритий і блокує прямий доступ до своєї бази cookies.",
+            "Використовуйте експортований файл cookies.txt, коли браузер (Chrome / Opera) відкритий і блокує прямий доступ до своєї бази cookies.",
         ).grid(row=0, column=1, padx=(0, 8), sticky="w")
 
         self.cookies_file_btn = ctk.CTkButton(
