@@ -27,13 +27,10 @@ from typing import Any
 # ---------------------------------------------------------------------------
 _ASCII_WEBVIEW_LIB_DIR: Path | None = None
 _ASCII_RUNTIME_ROOT: Path | None = None
-TARGET_MOTW_DLLS: frozenset[str] = frozenset(
-    {
-        "python.runtime.dll",
-        "clrloader.dll",
-        "webview2loader.dll",
-        "microsoft.web.webview2.core.dll",
-    }
+TARGET_MOTW_SUBDIRS: tuple[tuple[str, ...], ...] = (
+    ("pythonnet", "runtime"),
+    ("clr_loader", "ffi", "dlls"),
+    ("webview", "lib"),
 )
 
 
@@ -47,16 +44,26 @@ def _strip_zone_identifier(file_path: Path) -> None:
         pass
 
 
-def _strip_zone_identifier_tree(root_dir: Path) -> None:
-    """Remove :Zone.Identifier ONLY from the 4 targeted .NET/WebView2 DLLs (avoids triggering AV heuristics)."""
-    if sys.platform != "win32" or not root_dir.is_dir():
+def _strip_zone_identifier_dir(target_dir: Path) -> None:
+    """Remove :Zone.Identifier from all .dll files inside a specific runtime subdirectory."""
+    if sys.platform != "win32" or not target_dir.is_dir():
         return
     try:
-        for fp in root_dir.rglob("*.dll"):
-            if fp.name.lower() in TARGET_MOTW_DLLS:
+        for fp in target_dir.rglob("*.dll"):
+            if fp.is_file():
                 _strip_zone_identifier(fp)
     except OSError:
         pass
+
+
+def _strip_zone_identifier_tree(root_dir: Path) -> None:
+    """Remove :Zone.Identifier strictly from .dll files inside the 3 .NET/WebView2 runtime subdirs."""
+    if sys.platform != "win32" or not root_dir.is_dir():
+        return
+    for parts in TARGET_MOTW_SUBDIRS:
+        sub = root_dir.joinpath(*parts)
+        if sub.is_dir():
+            _strip_zone_identifier_dir(sub)
 
 
 def _get_short_ascii_path(path: Path) -> Path | None:
@@ -131,10 +138,11 @@ def _sync_dir_incremental(src_dir: Path, dst_dir: Path) -> None:
             if need_copy:
                 dst_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_file, dst_file)
-            if dst_file.name.lower() in TARGET_MOTW_DLLS:
+            if dst_file.suffix.lower() == ".dll":
                 _strip_zone_identifier(dst_file)
         except OSError:
             pass
+    _strip_zone_identifier_dir(dst_dir)
 
 
 def _resolve_bundle_root() -> Path:
@@ -147,8 +155,8 @@ def _resolve_bundle_root() -> Path:
 def _prepare_windows_dotnet_runtime() -> None:
     """
     Prepare Windows .NET Framework (clr_loader + pythonnet) before importing webview:
-    - Strips :Zone.Identifier from all DLLs in _internal
-    - Handles Cyrillic / non-ASCII paths via 8.3 short paths or a clean ASCII runtime mirror
+    - Strips :Zone.Identifier strictly from DLLs inside pythonnet/runtime, clr_loader/ffi/dlls, and webview/lib
+    - Handles Cyrillic / non-ASCII paths via 8.3 short paths or a clean ASCII runtime mirror (YoinkDL_rt)
     """
     global _ASCII_WEBVIEW_LIB_DIR, _ASCII_RUNTIME_ROOT
     if sys.platform != "win32":
@@ -180,7 +188,7 @@ def _prepare_windows_dotnet_runtime() -> None:
 
     for d in (clr_dlls_src, pynet_rt_src, wv_lib_src):
         if d.is_dir():
-            _strip_zone_identifier_tree(d)
+            _strip_zone_identifier_dir(d)
 
     paths_need_ascii = any(
         d.is_dir() and not str(d).isascii()
@@ -199,7 +207,7 @@ def _prepare_windows_dotnet_runtime() -> None:
         if ascii_root is not None:
             _ASCII_RUNTIME_ROOT = ascii_root
             if clr_dlls_ascii is None and clr_dlls_src.is_dir():
-                dst = ascii_root / "clr_loader" / "dlls"
+                dst = ascii_root / "clr_loader" / "ffi" / "dlls"
                 _sync_dir_incremental(clr_dlls_src, dst)
                 clr_dlls_ascii = dst
             if pynet_rt_ascii is None and pynet_rt_src.is_dir():
@@ -210,6 +218,7 @@ def _prepare_windows_dotnet_runtime() -> None:
                 dst = ascii_root / "webview" / "lib"
                 _sync_dir_incremental(wv_lib_src, dst)
                 wv_lib_ascii = dst
+            _strip_zone_identifier_tree(ascii_root)
 
     if wv_lib_ascii is not None and wv_lib_ascii.is_dir():
         _ASCII_WEBVIEW_LIB_DIR = wv_lib_ascii
