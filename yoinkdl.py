@@ -6,10 +6,12 @@ IPC server, and GitHub updater live in yoinkdl_core.py.
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -17,7 +19,260 @@ import time
 from pathlib import Path
 from typing import Any
 
+# ---------------------------------------------------------------------------
+# Windows .NET / PyWebView pre-import bootstrap:
+# 1) Strip NTFS Mark of the Web (:Zone.Identifier) from bundled DLLs
+# 2) Ensure clr_loader, pythonnet, and webview/lib load from a pure ASCII path
+#    even when YoinkDL.exe or %USERPROFILE% lives under Cyrillic / non-ASCII dirs.
+# ---------------------------------------------------------------------------
+_ASCII_WEBVIEW_LIB_DIR: Path | None = None
+_ASCII_RUNTIME_ROOT: Path | None = None
+
+
+def _strip_zone_identifier(file_path: Path) -> None:
+    """Silently remove Windows Mark of the Web (NTFS Zone.Identifier ADS) from a file."""
+    if sys.platform != "win32":
+        return
+    try:
+        os.remove(f"{file_path}:Zone.Identifier")
+    except OSError:
+        pass
+
+
+def _strip_zone_identifier_tree(root_dir: Path) -> None:
+    """Remove :Zone.Identifier from all DLL/PYD files under root_dir (e.g. _internal)."""
+    if sys.platform != "win32" or not root_dir.is_dir():
+        return
+    try:
+        for ext in ("*.dll", "*.pyd"):
+            for fp in root_dir.rglob(ext):
+                _strip_zone_identifier(fp)
+    except OSError:
+        pass
+
+
+def _get_short_ascii_path(path: Path) -> Path | None:
+    """Resolve Windows 8.3 short path if enabled on the volume and purely ASCII."""
+    if sys.platform != "win32":
+        return path if str(path).isascii() else None
+    if os.environ.get("YOINKDL_FORCE_ASCII_RT_COPY") == "1":
+        return None
+    try:
+        raw = str(path)
+        if raw.isascii():
+            return path
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetShortPathNameW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+        kernel32.GetShortPathNameW.restype = ctypes.c_uint
+        buf_len = kernel32.GetShortPathNameW(raw, None, 0)
+        if buf_len <= 0:
+            return None
+        buf = ctypes.create_unicode_buffer(buf_len + 1)
+        written = kernel32.GetShortPathNameW(raw, buf, buf_len + 1)
+        if written > 0 and buf.value.isascii() and os.path.exists(buf.value):
+            return Path(buf.value)
+    except Exception:
+        pass
+    return None
+
+
+def _pick_writable_ascii_runtime_root() -> Path | None:
+    """Select a guaranteed writable pure-ASCII directory (works even with Cyrillic user profiles)."""
+    candidates: list[Path] = []
+    pub = os.environ.get("PUBLIC", r"C:\Users\Public")
+    if pub and pub.isascii():
+        candidates.append(Path(pub) / "YoinkDL_rt")
+    prog_data = os.environ.get("ProgramData", r"C:\ProgramData")
+    if prog_data and prog_data.isascii():
+        candidates.append(Path(prog_data) / "YoinkDL" / "clr_rt")
+    temp_env = os.environ.get("TEMP", "")
+    if temp_env and temp_env.isascii():
+        candidates.append(Path(temp_env) / "YoinkDL_rt")
+    candidates.append(Path(r"C:\Temp\YoinkDL_rt"))
+
+    for cand in candidates:
+        if not str(cand).isascii():
+            continue
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / f".write_test_{os.getpid()}"
+            probe.write_bytes(b"ok")
+            probe.unlink(missing_ok=True)
+            return cand
+        except OSError:
+            continue
+    return None
+
+
+def _sync_dir_incremental(src_dir: Path, dst_dir: Path) -> None:
+    """Copy files from src_dir to dst_dir only when missing or size/mtime differs, stripping MotW."""
+    if not src_dir.is_dir():
+        return
+    for src_file in src_dir.rglob("*"):
+        if not src_file.is_file():
+            continue
+        rel = src_file.relative_to(src_dir)
+        dst_file = dst_dir / rel
+        try:
+            src_st = src_file.stat()
+            need_copy = True
+            if dst_file.is_file():
+                dst_st = dst_file.stat()
+                if dst_st.st_size == src_st.st_size and abs(dst_st.st_mtime - src_st.st_mtime) < 1.5:
+                    need_copy = False
+            if need_copy:
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+            _strip_zone_identifier(dst_file)
+        except OSError:
+            pass
+
+
+def _resolve_bundle_root() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass)
+    return Path(__file__).resolve().parent
+
+
+def _prepare_windows_dotnet_runtime() -> None:
+    """
+    Prepare Windows .NET Framework (clr_loader + pythonnet) before importing webview:
+    - Strips :Zone.Identifier from all DLLs in _internal
+    - Handles Cyrillic / non-ASCII paths via 8.3 short paths or a clean ASCII runtime mirror
+    """
+    global _ASCII_WEBVIEW_LIB_DIR, _ASCII_RUNTIME_ROOT
+    if sys.platform != "win32":
+        return
+
+    bundle_root = _resolve_bundle_root()
+    _strip_zone_identifier_tree(bundle_root)
+
+    # Locate source directories for clr_loader, pythonnet, and webview/lib
+    try:
+        import clr_loader
+        import clr_loader.ffi as clr_ffi
+        import clr_loader.netfx as clr_netfx
+        import pythonnet
+    except Exception:
+        return
+
+    clr_dlls_src = Path(clr_ffi.__file__).resolve().parent / "dlls"
+    pynet_rt_src = Path(pythonnet.__file__).resolve().parent / "runtime"
+    wv_lib_src = bundle_root / "webview" / "lib"
+    if not wv_lib_src.is_dir():
+        try:
+            import importlib.util
+            wv_spec = importlib.util.find_spec("webview")
+            if wv_spec and wv_spec.origin:
+                wv_lib_src = Path(wv_spec.origin).resolve().parent / "lib"
+        except Exception:
+            pass
+
+    for d in (clr_dlls_src, pynet_rt_src, wv_lib_src):
+        if d.is_dir():
+            _strip_zone_identifier_tree(d)
+
+    paths_need_ascii = any(
+        d.is_dir() and not str(d).isascii()
+        for d in (clr_dlls_src, pynet_rt_src, wv_lib_src)
+    )
+    if not paths_need_ascii and os.environ.get("YOINKDL_FORCE_ASCII_RT_COPY") != "1":
+        return
+
+    arch = "amd64" if sys.maxsize > 2**32 else "x86"
+    clr_dlls_ascii = _get_short_ascii_path(clr_dlls_src) if clr_dlls_src.is_dir() else None
+    pynet_rt_ascii = _get_short_ascii_path(pynet_rt_src) if pynet_rt_src.is_dir() else None
+    wv_lib_ascii = _get_short_ascii_path(wv_lib_src) if wv_lib_src.is_dir() else None
+
+    if clr_dlls_ascii is None or pynet_rt_ascii is None or (wv_lib_src.is_dir() and wv_lib_ascii is None):
+        ascii_root = _pick_writable_ascii_runtime_root()
+        if ascii_root is not None:
+            _ASCII_RUNTIME_ROOT = ascii_root
+            if clr_dlls_ascii is None and clr_dlls_src.is_dir():
+                dst = ascii_root / "clr_loader" / "dlls"
+                _sync_dir_incremental(clr_dlls_src, dst)
+                clr_dlls_ascii = dst
+            if pynet_rt_ascii is None and pynet_rt_src.is_dir():
+                dst = ascii_root / "pythonnet" / "runtime"
+                _sync_dir_incremental(pynet_rt_src, dst)
+                pynet_rt_ascii = dst
+            if wv_lib_ascii is None and wv_lib_src.is_dir():
+                dst = ascii_root / "webview" / "lib"
+                _sync_dir_incremental(wv_lib_src, dst)
+                wv_lib_ascii = dst
+
+    if wv_lib_ascii is not None and wv_lib_ascii.is_dir():
+        _ASCII_WEBVIEW_LIB_DIR = wv_lib_ascii
+
+    # Redirect clr_loader.ffi.load_netfx to the pure-ASCII ClrLoader.dll path
+    if clr_dlls_ascii is not None:
+        ascii_clr_dll = clr_dlls_ascii / arch / "ClrLoader.dll"
+        if ascii_clr_dll.is_file():
+            _strip_zone_identifier(ascii_clr_dll)
+
+            def _load_netfx_ascii() -> Any:
+                return clr_ffi.ffi.dlopen(str(ascii_clr_dll))
+
+            clr_ffi.load_netfx = _load_netfx_ascii
+            clr_netfx.load_netfx = _load_netfx_ascii
+
+    # Pre-initialize pythonnet from the pure-ASCII Python.Runtime.dll before `import webview`
+    if pynet_rt_ascii is not None and not getattr(pythonnet, "_LOADED", False):
+        ascii_py_dll = pynet_rt_ascii / "Python.Runtime.dll"
+        if ascii_py_dll.is_file():
+            _strip_zone_identifier(ascii_py_dll)
+            try:
+                rt = clr_loader.get_netfx()
+                pythonnet.set_runtime(rt)
+                asm = rt.get_assembly(str(ascii_py_dll))
+                init_fn = asm.get_function("Python.Runtime.Loader.Initialize")
+                if init_fn(b"") == 0:
+                    pythonnet._LOADER_ASSEMBLY = asm
+                    pythonnet._LOADED = True
+                    atexit.register(pythonnet.unload)
+            except Exception:
+                # Fallback: let pythonnet/webview attempt default loading
+                pass
+
+
+def _patch_webview_interop_paths() -> None:
+    """Redirect pywebview's interop_dll_path to our clean ASCII webview/lib mirror when needed."""
+    if sys.platform != "win32" or _ASCII_WEBVIEW_LIB_DIR is None:
+        return
+    try:
+        import platform as _plat
+        import webview.util as _wv_util
+
+        orig_interop_dll_path = _wv_util.interop_dll_path
+        ascii_lib = _ASCII_WEBVIEW_LIB_DIR
+
+        def _ascii_interop_dll_path(dll_name: str) -> str:
+            lookup = dll_name
+            if lookup == "WebBrowserInterop.dll":
+                lookup = (
+                    "WebBrowserInterop.x64.dll"
+                    if _plat.architecture()[0] == "64bit"
+                    else "WebBrowserInterop.x86.dll"
+                )
+            direct = ascii_lib / lookup
+            if direct.exists():
+                return str(direct)
+            runtime_native = ascii_lib / "runtimes" / lookup / "native"
+            if runtime_native.exists():
+                return str(runtime_native)
+            return orig_interop_dll_path(dll_name)
+
+        _wv_util.interop_dll_path = _ascii_interop_dll_path
+    except Exception:
+        pass
+
+
+_prepare_windows_dotnet_runtime()
+
 import webview
+
+_patch_webview_interop_paths()
 
 from yoinkdl_core import (
     APP_NAME,
@@ -784,6 +1039,18 @@ class YoinkWebViewShell:
         ico_path = resource_path("icon.ico")
         local_appdata = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or str(get_app_dir())
         storage_dir = Path(local_appdata) / "YoinkDL" / "WebView2"
+        if sys.platform == "win32" and not str(storage_dir).isascii():
+            try:
+                storage_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            short_st = _get_short_ascii_path(storage_dir)
+            if short_st is not None:
+                storage_dir = short_st
+            else:
+                ascii_base = _ASCII_RUNTIME_ROOT or _pick_writable_ascii_runtime_root()
+                if ascii_base is not None:
+                    storage_dir = ascii_base / "WebView2_cache"
         start_kwargs: dict[str, Any] = {
             "func": self._on_webview_started,
             "gui": "edgechromium",
