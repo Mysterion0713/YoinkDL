@@ -35,7 +35,7 @@ if sys.platform == "win32":
 
 
 APP_NAME = "YoinkDL"
-APP_VERSION = "11.0"
+APP_VERSION = "11.1"
 GITHUB_REPO = "Mysterion0713/YoinkDL"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"

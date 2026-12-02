@@ -102,6 +102,93 @@ class TestMediaLogic(unittest.TestCase):
         )
         self.assertIn("Cookies", cookie_badge)
 
+    def test_gpu_exact_section_clip_args_and_fallback_detection(self) -> None:
+        self.assertEqual(
+            media.build_section_gpu_downloader_args("h264_nvenc"),
+            ["--downloader-args", "ffmpeg_o:-c:v h264_nvenc -preset p4 -cq 20 -pix_fmt yuv420p"],
+        )
+        self.assertIn("h264_amf", " ".join(media.build_section_gpu_downloader_args("h264_amf")))
+        self.assertIn("h264_qsv", " ".join(media.build_section_gpu_downloader_args("h264_qsv")))
+        self.assertEqual(media.build_section_gpu_downloader_args("libx264"), [])
+        self.assertEqual(media.build_section_gpu_downloader_args(None), [])
+
+        def _make_task(**overrides: object) -> shared.QueueItem:
+            base = dict(
+                item_id="t1",
+                url="https://www.youtube.com/watch?v=LXb3EKWsInQ",
+                title="Test",
+                mode=shared.MODE_VIDEO,
+                quality=shared.QUALITY_BEST,
+                output_dir=".",
+                allow_overwrite=True,
+                allow_playlist=False,
+                clean_filenames=False,
+                cookies_browser="Без cookies",
+                cookies_file="",
+                filename_template=shared.TEMPLATE_TITLE,
+                speed_limit="Без обмежень",
+                sponsorblock=False,
+                clip_enabled=True,
+                clip_start="00:00:05.0",
+                clip_end="00:00:08.0",
+                clip_output_mode=shared.CLIP_OUT_MP4,
+                mute_audio=False,
+                gpu_accel=True,
+                fast_cut=False,
+            )
+            base.update(overrides)
+            return shared.QueueItem(**base)  # type: ignore[arg-type]
+
+        # 1) Exact clip + GPU ON + NVENC -> passes --force-keyframes-at-cuts + --downloader-args
+        cmd_gpu = media.build_ytdlp_download_command(
+            Path("yt-dlp.exe"),
+            _make_task(gpu_accel=True, fast_cut=False),
+            use_impersonate_chrome=False,
+            section_hw_encoder="h264_nvenc",
+        )
+        self.assertIn("--force-keyframes-at-cuts", cmd_gpu)
+        self.assertIn("--downloader-args", cmd_gpu)
+        self.assertIn("ffmpeg_o:-c:v h264_nvenc -preset p4 -cq 20 -pix_fmt yuv420p", cmd_gpu)
+
+        # 2) Exact clip + GPU OFF -> NO --downloader-args
+        cmd_cpu = media.build_ytdlp_download_command(
+            Path("yt-dlp.exe"),
+            _make_task(gpu_accel=False, fast_cut=False),
+            use_impersonate_chrome=False,
+            section_hw_encoder="h264_nvenc",
+        )
+        self.assertIn("--force-keyframes-at-cuts", cmd_cpu)
+        self.assertNotIn("--downloader-args", cmd_cpu)
+
+        # 3) Fast cut (keyframe) -> NO --force-keyframes-at-cuts and NO --downloader-args
+        cmd_fast = media.build_ytdlp_download_command(
+            Path("yt-dlp.exe"),
+            _make_task(gpu_accel=True, fast_cut=True),
+            use_impersonate_chrome=False,
+            section_hw_encoder="h264_nvenc",
+        )
+        self.assertNotIn("--force-keyframes-at-cuts", cmd_fast)
+        self.assertNotIn("--downloader-args", cmd_fast)
+
+        # 4) <= 10 MB, GIF, and audio-only clips -> NO GPU section downloader args
+        for extra in (
+            {"clip_output_mode": shared.CLIP_OUT_10MB},
+            {"clip_output_mode": shared.CLIP_OUT_GIF},
+            {"mode": shared.MODE_AUDIO},
+        ):
+            cmd_other = media.build_ytdlp_download_command(
+                Path("yt-dlp.exe"),
+                _make_task(**extra),
+                use_impersonate_chrome=False,
+                section_hw_encoder="h264_nvenc",
+            )
+            self.assertNotIn("--downloader-args", cmd_other)
+
+        # 5) GPU failure detection triggers CPU retry on FFmpeg/encoder errors only
+        self.assertTrue(media.is_gpu_section_encode_error("ERROR: ffmpeg exited with code 1", "h264_nvenc"))
+        self.assertTrue(media.is_gpu_section_encode_error("Could not open encoder before EOF", "h264_nvenc"))
+        self.assertFalse(media.is_gpu_section_encode_error("ERROR: Video unavailable", "h264_nvenc"))
+
 
 if __name__ == "__main__":
     unittest.main()

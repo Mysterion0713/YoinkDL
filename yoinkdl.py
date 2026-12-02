@@ -1,5 +1,5 @@
 """
-YoinkDL v11.0 — Edge WebView2 (PyWebView) Desktop Shell.
+YoinkDL v11.1 — Edge WebView2 (PyWebView) Desktop Shell.
 All business logic, yt-dlp/FFmpeg/gallery-dl pipelines, tray controller,
 IPC server, and GitHub updater live in yoinkdl_core.py.
 """

@@ -889,6 +889,42 @@ def build_video_encoder_args(
     return args
 
 
+def build_section_gpu_downloader_args(hw_encoder: str | None) -> list[str]:
+    """Build yt-dlp --downloader-args for GPU-accelerated exact section cuts (--force-keyframes-at-cuts)."""
+    enc = (hw_encoder or "").strip()
+    if enc == "h264_nvenc":
+        ff_args = "-c:v h264_nvenc -preset p4 -cq 20 -pix_fmt yuv420p"
+    elif enc == "h264_amf":
+        ff_args = "-c:v h264_amf -quality balanced -rc cqp -qp_i 20 -qp_p 20 -pix_fmt yuv420p"
+    elif enc == "h264_qsv":
+        ff_args = "-c:v h264_qsv -preset fast -global_quality 20 -pix_fmt nv12"
+    else:
+        return []
+    return ["--downloader-args", f"ffmpeg_o:{ff_args}"]
+
+
+def is_gpu_section_encode_error(output_text: str, hw_encoder: str | None = None) -> bool:
+    """Detect FFmpeg/hardware-encoder failure during yt-dlp GPU section cutting so we can retry on CPU."""
+    low = (output_text or "").lower()
+    if not low:
+        return False
+    enc_low = (hw_encoder or "").strip().lower()
+    markers = (
+        "ffmpeg exited with code",
+        "conversion failed",
+        "error initializing output stream",
+        "could not open encoder",
+        "codec not currently supported",
+        "no capable devices found",
+        "nvenc",
+        "h264_amf",
+        "h264_qsv",
+    )
+    if enc_low and enc_low in low:
+        return True
+    return any(m in low for m in markers)
+
+
 def plan_under_10mb_encode(
     duration_sec: float,
     mute_audio: bool = False,
@@ -1107,6 +1143,7 @@ def build_ytdlp_download_command(
     use_impersonate_chrome: bool,
     ffmpeg_path: str | None = None,
     embed_thumbnail: bool = True,
+    section_hw_encoder: str | None = None,
 ) -> list[str]:
     """Build yt-dlp download command with 4K-safe res-first sorting and optional clip/audio options."""
     tmpl_str = TEMPLATE_MAP.get(task.filename_template, "%(title).180B.%(ext)s")
@@ -1150,6 +1187,13 @@ def build_ytdlp_download_command(
         use_fast = task.fast_cut and task.clip_output_mode == CLIP_OUT_MP4 and not audio_only
         if not use_fast:
             cmd.append("--force-keyframes-at-cuts")
+            if (
+                not audio_only
+                and task.clip_output_mode == CLIP_OUT_MP4
+                and task.gpu_accel
+                and section_hw_encoder in HW_ENCODER_ORDER
+            ):
+                cmd.extend(build_section_gpu_downloader_args(section_hw_encoder))
     cmd.extend(build_cookies_args(task.cookies_browser, task.cookies_file))
     if task.sponsorblock:
         cmd.extend(["--sponsorblock-remove", "sponsor,selfpromo"])

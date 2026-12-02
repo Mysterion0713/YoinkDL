@@ -178,6 +178,7 @@ from yoinkdl_media import (  # noqa: F401
     HW_ENCODER_ORDER,
     _get_pil,
     build_safe_local_output_path,
+    build_section_gpu_downloader_args,
     build_under_10mb_vf,
     build_video_encoder_args,
     build_ytdlp_download_command,
@@ -192,6 +193,7 @@ from yoinkdl_media import (  # noqa: F401
     humanize_ytdlp_error,
     inspect_local_media_file,
     is_chrome_cookie_lock_error,
+    is_gpu_section_encode_error,
     is_log_error_message,
     is_preprocessing_conversion_error,
     is_safe_temp_preview_file,
@@ -2172,6 +2174,7 @@ class YoinkEngine:
         task: QueueItem,
         use_impersonate_chrome: bool,
         embed_thumbnail: bool = True,
+        section_hw_encoder: str | None = None,
     ) -> list[str]:
         return build_ytdlp_download_command(
             ytdlp_exe,
@@ -2179,6 +2182,7 @@ class YoinkEngine:
             use_impersonate_chrome=use_impersonate_chrome,
             ffmpeg_path=self.ffmpeg_path,
             embed_thumbnail=embed_thumbnail,
+            section_hw_encoder=section_hw_encoder,
         )
 
     def _handle_progress_line(self, line: str, queued_task: QueueItem | None = None) -> None:
@@ -2966,8 +2970,33 @@ class YoinkEngine:
                     cands.append(p.with_name(cl + ext))
             return cands
 
-        def _run_attempt(embed_thumb: bool = True) -> dict[str, Any]:
-            cmd = self._build_ytdlp_command(ytdlp_exe, task, use_impersonate, embed_thumbnail=embed_thumb)
+        is_exact_video_clip = (
+            bool(task.clip_enabled)
+            and bool(task.clip_start)
+            and bool(task.clip_end)
+            and not audio_only
+            and not task.fast_cut
+            and task.clip_output_mode == CLIP_OUT_MP4
+        )
+        section_hw_enc: str | None = None
+        if is_exact_video_clip and task.gpu_accel:
+            detected_enc = self._get_active_video_encoder(True)
+            if detected_enc in HW_ENCODER_ORDER:
+                section_hw_enc = detected_enc
+                self._log(f"[FFmpeg] Точна обрізка: {section_hw_enc}")
+            else:
+                self._log("[FFmpeg] Точна обрізка: libx264 (CPU)")
+        elif is_exact_video_clip:
+            self._log("[FFmpeg] Точна обрізка: libx264 (CPU)")
+
+        def _run_attempt(embed_thumb: bool = True, hw_enc: str | None = None) -> dict[str, Any]:
+            cmd = self._build_ytdlp_command(
+                ytdlp_exe,
+                task,
+                use_impersonate,
+                embed_thumbnail=embed_thumb,
+                section_hw_encoder=hw_enc,
+            )
             st: dict[str, Any] = {
                 "return_code": -1, "early_exists_abort": False, "already_downloaded": False,
                 "chrome_cookie_locked": False, "detected_filepath": None, "detected_title": task.title,
@@ -3060,7 +3089,7 @@ class YoinkEngine:
                     self._unregister_proc(proc)
             return st
 
-        att = _run_attempt(embed_thumb=True)
+        att = _run_attempt(embed_thumb=True, hw_enc=section_hw_enc)
         if att["launch_error"]:
             return False, str(att["launch_error"]), False
         if self.cancel_requested or self.cancel_event.is_set():
@@ -3077,6 +3106,35 @@ class YoinkEngine:
         recent_out: deque[str] = att["recent_output"]
         err_combined = "\n".join(recent_out)
 
+        # Fallback to CPU (libx264) if GPU hardware encoder fails during exact section cutting
+        if (
+            rc != 0
+            and section_hw_enc is not None
+            and not cookie_locked
+            and not is_preprocessing_conversion_error(err_combined)
+            and is_gpu_section_encode_error(err_combined, section_hw_enc)
+        ):
+            self._log(
+                f"⚠ [FFmpeg] Помилка апаратного кодера {section_hw_enc} при точній обрізці — повтор на CPU (libx264)..."
+            )
+            self._cleanup_temp_files(task.output_dir, pre_existing, start_time)
+            section_hw_enc = None
+            att_cpu = _run_attempt(embed_thumb=True, hw_enc=None)
+            if att_cpu["launch_error"]:
+                return False, str(att_cpu["launch_error"]), False
+            if self.cancel_requested or self.cancel_event.is_set():
+                time.sleep(0.25)
+                self._cleanup_temp_files(task.output_dir, pre_existing, start_time)
+                return False, "Скасовано. Тимчасові файли видалено.", False
+            rc = int(att_cpu["return_code"])
+            early_exists = bool(att_cpu["early_exists_abort"])
+            already_dl = bool(att_cpu["already_downloaded"])
+            cookie_locked = bool(att_cpu["chrome_cookie_locked"])
+            det_file = att_cpu["detected_filepath"]
+            det_title = str(att_cpu["detected_title"] or task.title)
+            recent_out = att_cpu["recent_output"]
+            err_combined = "\n".join(recent_out)
+
         # Обробка Preprocessing: Conversion failed! (v9.1)
         if rc != 0 and is_preprocessing_conversion_error(err_combined):
             assembled = self._resolve_fresh_assembled_file(task.output_dir, pre_existing, det_file, start_time)
@@ -3088,7 +3146,7 @@ class YoinkEngine:
             else:
                 self._log("↻ Preprocessing: Conversion failed! Повтор без обкладинки...")
                 self._cleanup_temp_files(task.output_dir, pre_existing, start_time)
-                att2 = _run_attempt(embed_thumb=False)
+                att2 = _run_attempt(embed_thumb=False, hw_enc=section_hw_enc)
                 if att2["launch_error"]:
                     return False, str(att2["launch_error"]), False
                 if self.cancel_requested or self.cancel_event.is_set():
