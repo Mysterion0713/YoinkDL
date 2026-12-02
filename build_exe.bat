@@ -15,26 +15,43 @@ if not %errorlevel%==0 (
     exit /b 1
 )
 
-if not exist "%~dp0_portable_bins" mkdir "%~dp0_portable_bins"
-for %%F in (yt-dlp.exe gallery-dl.exe ffmpeg.exe ffprobe.exe ffplay.exe deno.exe config.json history.json yoinkdl_native_host.json) do (
-    if exist "%~dp0dist\YoinkDL\%%F" move /Y "%~dp0dist\YoinkDL\%%F" "%~dp0_portable_bins\%%F" >nul
-)
+set "STAGE_DIST=%~dp0build\_stage_dist"
+if exist "%STAGE_DIST%" rmdir /S /Q "%STAGE_DIST%" 2>nul
 
-echo Building YoinkDL v9.1 (YoinkDL.exe + yoinkdl_host.exe) from YoinkDL.spec...
-"%PY%" -m PyInstaller --noconfirm --clean YoinkDL.spec
+echo Building YoinkDL v10.0 (Edge WebView2 + yoinkdl_host.exe) into staging folder...
+"%PY%" -m PyInstaller --noconfirm --clean --distpath "%STAGE_DIST%" YoinkDL.spec
 set "BUILD_ERR=%errorlevel%"
-
-for %%F in (yt-dlp.exe gallery-dl.exe ffmpeg.exe ffprobe.exe ffplay.exe deno.exe config.json history.json yoinkdl_native_host.json) do (
-    if exist "%~dp0_portable_bins\%%F" move /Y "%~dp0_portable_bins\%%F" "%~dp0dist\YoinkDL\%%F" >nul
-)
-rmdir /S /Q "%~dp0_portable_bins" 2>nul
-
 if not %BUILD_ERR%==0 (
     echo.
     echo Build failed. Check the output above.
     if /I not "%~1"=="--no-pause" pause
     exit /b %BUILD_ERR%
 )
+
+if not exist "%~dp0dist\YoinkDL" mkdir "%~dp0dist\YoinkDL"
+
+echo Updating dist\YoinkDL\ without touching external binaries or user config...
+copy /Y "%STAGE_DIST%\YoinkDL\YoinkDL.exe" "%~dp0dist\YoinkDL\YoinkDL.exe" >nul
+if errorlevel 1 (
+    echo ERROR: Could not overwrite dist\YoinkDL\YoinkDL.exe - close YoinkDL first.
+    if /I not "%~1"=="--no-pause" pause
+    exit /b 1
+)
+copy /Y "%STAGE_DIST%\YoinkDL\yoinkdl_host.exe" "%~dp0dist\YoinkDL\yoinkdl_host.exe" >nul
+if errorlevel 1 (
+    echo ERROR: Could not overwrite dist\YoinkDL\yoinkdl_host.exe.
+    if /I not "%~1"=="--no-pause" pause
+    exit /b 1
+)
+
+robocopy "%STAGE_DIST%\YoinkDL\_internal" "%~dp0dist\YoinkDL\_internal" /MIR /NFL /NDL /NJH /NJS /NC /NS /R:2 /W:1 >nul
+if errorlevel 8 (
+    echo ERROR: robocopy failed while updating dist\YoinkDL\_internal.
+    if /I not "%~1"=="--no-pause" pause
+    exit /b 1
+)
+
+rmdir /S /Q "%STAGE_DIST%" 2>nul
 
 echo.
 echo Syncing extension assets and packaging release archives...
