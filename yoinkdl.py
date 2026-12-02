@@ -1,5 +1,5 @@
 """
-YoinkDL v10.0 — Edge WebView2 (PyWebView) Desktop Shell.
+YoinkDL v10.1 — Edge WebView2 (PyWebView) Desktop Shell.
 All business logic, yt-dlp/FFmpeg/gallery-dl pipelines, tray controller,
 IPC server, and GitHub updater live in yoinkdl_core.py.
 """
@@ -27,6 +27,14 @@ from typing import Any
 # ---------------------------------------------------------------------------
 _ASCII_WEBVIEW_LIB_DIR: Path | None = None
 _ASCII_RUNTIME_ROOT: Path | None = None
+TARGET_MOTW_DLLS: frozenset[str] = frozenset(
+    {
+        "python.runtime.dll",
+        "clrloader.dll",
+        "webview2loader.dll",
+        "microsoft.web.webview2.core.dll",
+    }
+)
 
 
 def _strip_zone_identifier(file_path: Path) -> None:
@@ -40,12 +48,12 @@ def _strip_zone_identifier(file_path: Path) -> None:
 
 
 def _strip_zone_identifier_tree(root_dir: Path) -> None:
-    """Remove :Zone.Identifier from all DLL/PYD files under root_dir (e.g. _internal)."""
+    """Remove :Zone.Identifier ONLY from the 4 targeted .NET/WebView2 DLLs (avoids triggering AV heuristics)."""
     if sys.platform != "win32" or not root_dir.is_dir():
         return
     try:
-        for ext in ("*.dll", "*.pyd"):
-            for fp in root_dir.rglob(ext):
+        for fp in root_dir.rglob("*.dll"):
+            if fp.name.lower() in TARGET_MOTW_DLLS:
                 _strip_zone_identifier(fp)
     except OSError:
         pass
@@ -123,7 +131,8 @@ def _sync_dir_incremental(src_dir: Path, dst_dir: Path) -> None:
             if need_copy:
                 dst_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_file, dst_file)
-            _strip_zone_identifier(dst_file)
+            if dst_file.name.lower() in TARGET_MOTW_DLLS:
+                _strip_zone_identifier(dst_file)
         except OSError:
             pass
 
@@ -923,7 +932,7 @@ class YoinkWebViewShell:
     def _on_window_closed(self) -> None:
         self._perform_shutdown()
 
-    def _perform_shutdown(self) -> None:
+    def _perform_shutdown(self, *, non_blocking: bool = False) -> None:
         if self._shutdown_done:
             return
         self._persist_window_geometry()
@@ -931,28 +940,60 @@ class YoinkWebViewShell:
         self._ui_ready.set()
         self._event_queue.put(None)
 
-        if self._ipc is not None:
+        ipc = self._ipc
+        self._ipc = None
+        tray = self._tray
+        self._tray = None
+
+        # Always remove tray icon synchronously (< 1 ms) so no ghost icon survives os._exit(0)
+        if tray is not None:
             try:
-                self._ipc.stop()
+                tray.remove_icon_sync()
             except Exception:
                 pass
-            self._ipc = None
 
-        if self._tray is not None:
+        def _cleanup_services() -> None:
+            if ipc is not None:
+                try:
+                    ipc.stop()
+                except Exception:
+                    pass
+            if tray is not None:
+                try:
+                    tray.stop()
+                except Exception:
+                    pass
             try:
-                self._tray.stop()
+                self.engine.shutdown_all()
             except Exception:
                 pass
-            self._tray = None
 
-        try:
-            self.engine.shutdown_all()
-        except Exception:
-            pass
+        if non_blocking:
+            t = threading.Thread(target=_cleanup_services, name="YoinkFastShutdown", daemon=True)
+            t.start()
+            t.join(timeout=0.4)
+        else:
+            _cleanup_services()
+
+    def _schedule_hard_exit(self, delay_sec: float = 0.25) -> None:
+        """Remove tray icon synchronously and guarantee process exit even if CLR/WebView2 threads linger."""
+        def _die() -> None:
+            tray = self._tray
+            if tray is not None:
+                try:
+                    tray.remove_icon_sync()
+                except Exception:
+                    pass
+            os._exit(0)
+
+        timer = threading.Timer(max(0.05, delay_sec), _die)
+        timer.daemon = True
+        timer.start()
 
     def quit_app(self) -> None:
         self._force_quit = True
-        self._perform_shutdown()
+        self._perform_shutdown(non_blocking=True)
+        self._schedule_hard_exit(1.2)
         win = self._window
         if win is not None:
             try:
@@ -962,7 +1003,7 @@ class YoinkWebViewShell:
 
     def restart_app(self) -> None:
         self._force_quit = True
-        self._perform_shutdown()
+        self._perform_shutdown(non_blocking=True)
         try:
             if getattr(sys, "frozen", False):
                 cmd = [sys.executable, "--ignore-pid", str(os.getpid())]
@@ -971,6 +1012,7 @@ class YoinkWebViewShell:
             subprocess.Popen(cmd, cwd=str(get_app_dir()))
         except Exception:
             pass
+        self._schedule_hard_exit(0.35)
         win = self._window
         if win is not None:
             try:
@@ -980,16 +1022,27 @@ class YoinkWebViewShell:
 
     def launch_update_bat_and_exit(self, bat_path: Path) -> None:
         self._force_quit = True
-        self._perform_shutdown()
+        self._perform_shutdown(non_blocking=True)
         try:
-            flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
-            subprocess.Popen(
-                ["cmd.exe", "/c", str(bat_path)],
-                creationflags=flags if sys.platform == "win32" else 0,
-                close_fds=True,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "close_fds": True,
+            }
+            if sys.platform == "win32":
+                # Never combine CREATE_NO_WINDOW with DETACHED_PROCESS (Windows ignores CREATE_NO_WINDOW).
+                create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                popen_kwargs["creationflags"] = create_no_window | create_new_group
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = SW_HIDE
+                popen_kwargs["startupinfo"] = si
+            subprocess.Popen(["cmd.exe", "/c", str(bat_path)], **popen_kwargs)
         except Exception:
             pass
+        self._schedule_hard_exit(0.25)
         win = self._window
         if win is not None:
             try:

@@ -18,7 +18,7 @@ if not %errorlevel%==0 (
 set "STAGE_DIST=%~dp0build\_stage_dist"
 if exist "%STAGE_DIST%" rmdir /S /Q "%STAGE_DIST%" 2>nul
 
-echo Building YoinkDL v10.0 (Edge WebView2 + yoinkdl_host.exe) into staging folder...
+echo Building YoinkDL v10.1 (Edge WebView2 + yoinkdl_host.exe) into staging folder...
 "%PY%" -m PyInstaller --noconfirm --clean --distpath "%STAGE_DIST%" YoinkDL.spec
 set "BUILD_ERR=%errorlevel%"
 if not %BUILD_ERR%==0 (

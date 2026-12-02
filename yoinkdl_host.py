@@ -1,5 +1,5 @@
 """
-YoinkDL v10.0 — Легкий автономний Native Messaging Host (com.yoinkdl.host) для Chrome / Opera / Opera GX / Edge.
+YoinkDL v10.1 — Легкий автономний Native Messaging Host (com.yoinkdl.host) для Chrome / Opera / Opera GX / Edge.
 ВАЖЛИВО: Використовує ВИКЛЮЧНО стандартну бібліотеку Python (без імпорту tkinter / customtkinter / webview / PIL),
 щоб холодний старт займав < 0.1 с і працював без запуску GUI YoinkDL.exe.
 """
@@ -33,7 +33,7 @@ if sys.platform == "win32":
     import msvcrt
 
 APP_NAME = "YoinkDL"
-APP_VERSION = "10.0"
+APP_VERSION = "10.1"
 NATIVE_HOST_NAME = "com.yoinkdl.host"
 MAX_HISTORY_ITEMS = 15
 
@@ -1571,7 +1571,7 @@ class StandaloneDownloadManager:
                     "-f",
                     fmt_sel,
                     "-S",
-                    "vcodec:h264,ext:mp4:m4a",
+                    "res,vcodec:h264,acodec:aac,ext:mp4:m4a",
                     "--merge-output-format",
                     "mp4",
                     "--postprocessor-args",

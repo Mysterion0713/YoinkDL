@@ -12,6 +12,7 @@ import base64
 import concurrent.futures
 import ctypes
 import hashlib
+import hmac
 import html
 import http.server
 import io
@@ -45,7 +46,7 @@ if sys.platform == "win32":
 
 
 APP_NAME = "YoinkDL"
-APP_VERSION = "10.0"
+APP_VERSION = "10.1"
 GITHUB_REPO = "Mysterion0713/YoinkDL"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -2849,14 +2850,18 @@ def build_video_encoder_args(
         args = ["-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p"]
 
     if video_kbps is not None and video_kbps > 0:
+        maxrate_kbps = max(video_kbps, int(video_kbps * 1.15))
+        bufsize_kbps = max(maxrate_kbps, int(video_kbps * 2))
+        if encoder == "h264_nvenc":
+            args.extend(["-rc", "vbr"])
         args.extend(
             [
                 "-b:v",
                 f"{video_kbps}k",
                 "-maxrate",
-                f"{video_kbps}k",
+                f"{maxrate_kbps}k",
                 "-bufsize",
-                f"{video_kbps * 2}k",
+                f"{bufsize_kbps}k",
             ]
         )
     else:
@@ -2869,6 +2874,73 @@ def build_video_encoder_args(
         else:
             args.extend(["-crf", "20"])
     return args
+
+
+def plan_under_10mb_encode(
+    duration_sec: float,
+    mute_audio: bool = False,
+    *,
+    user_max_h: int | None = None,
+    target_mb: float = 9.3,
+) -> dict[str, Any]:
+    """
+    Calculate adaptive audio bitrate/channels, video bitrate, and downscale height
+    for fast, predictable <= 10 MB compression (even on 1 GB+ sources).
+    """
+    dur = max(0.5, float(duration_sec or 0.5))
+    if mute_audio:
+        audio_kbps = 0
+        audio_channels = 0
+    elif dur <= 120.0:
+        audio_kbps = 96
+        audio_channels = 2
+    elif dur <= 300.0:
+        audio_kbps = 64
+        audio_channels = 2
+    else:
+        audio_kbps = 48
+        audio_channels = 1
+
+    raw_video_kbps = int((target_mb * 8192.0) / dur) - audio_kbps
+    low_quality_warning = raw_video_kbps < 80
+    video_kbps = max(64, min(12_000, raw_video_kbps))
+
+    if low_quality_warning or video_kbps < 350:
+        scale_h: int | None = 360
+    elif video_kbps < 700:
+        scale_h = 480
+    elif video_kbps < 1400:
+        scale_h = 720
+    else:
+        scale_h = None
+
+    if user_max_h is not None and user_max_h > 0:
+        scale_h = min(scale_h, user_max_h) if scale_h is not None else user_max_h
+
+    return {
+        "duration": dur,
+        "audio_kbps": audio_kbps,
+        "audio_channels": audio_channels,
+        "video_kbps": video_kbps,
+        "scale_max_h": scale_h,
+        "low_quality_warning": low_quality_warning,
+    }
+
+
+def step_down_height(cur_max_h: int | None) -> int:
+    """Lower target video height by one tier for <= 10 MB auto-retry pass."""
+    if cur_max_h is None or cur_max_h > 720:
+        return 720
+    if cur_max_h > 480:
+        return 480
+    return 360
+
+
+def build_under_10mb_vf(scale_max_h: int | None) -> str:
+    """Build FFmpeg video filter with adaptive height clamp and even dimensions for H.264."""
+    if scale_max_h is not None and scale_max_h > 0:
+        return f"scale=-2:'min({int(scale_max_h)},ih)',pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    return "pad=ceil(iw/2)*2:ceil(ih/2)*2"
 
 
 def get_default_downloads_dir() -> str:
@@ -3255,6 +3327,34 @@ class ReleaseUpdateInfo:
     asset_url: str
     asset_size: int
     is_light_update: bool
+    asset_sha256: str = ""
+
+
+def extract_sha256_digest(raw_digest: str | None) -> str:
+    """Extract normalized 64-char hex SHA-256 from GitHub asset digest ('sha256:<hex>')."""
+    s = str(raw_digest or "").strip()
+    if s.lower().startswith("sha256:"):
+        s = s[7:].strip()
+    if len(s) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in s):
+        return s.lower()
+    return ""
+
+
+def verify_file_sha256(file_path: Path, expected_sha256: str | None) -> bool:
+    """Compute SHA-256 of file_path and compare via hmac.compare_digest when expected hash is present."""
+    expected = extract_sha256_digest(expected_sha256)
+    if not expected:
+        return True
+    if not file_path.is_file():
+        return False
+    h = hashlib.sha256()
+    with file_path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return hmac.compare_digest(h.hexdigest().lower(), expected)
 
 
 def parse_github_release_payload(
@@ -3309,6 +3409,7 @@ def parse_github_release_payload(
 
     asset_name = str(chosen.get("name") or "").strip() if chosen else ""
     asset_url = str(chosen.get("browser_download_url") or "").strip() if chosen else ""
+    asset_sha256 = extract_sha256_digest(chosen.get("digest")) if chosen else ""
     try:
         asset_size = int(chosen.get("size") or 0) if chosen else 0
     except (TypeError, ValueError):
@@ -3328,6 +3429,7 @@ def parse_github_release_payload(
         asset_url=asset_url,
         asset_size=max(0, asset_size),
         is_light_update=is_light,
+        asset_sha256=asset_sha256,
     )
 
 
@@ -3434,6 +3536,11 @@ def extract_and_prepare_update_stage(
     return payload_root
 
 
+def _escape_bat_percent(value: str) -> str:
+    """Escape literal '%' as '%%' for safe use inside cmd.exe .bat `set` lines (with DelayedExpansion disabled)."""
+    return str(value).replace("%", "%%")
+
+
 def build_apply_update_bat_script(
     old_pid: int,
     stage_dir: Path,
@@ -3446,23 +3553,28 @@ def build_apply_update_bat_script(
 ) -> str:
     """Генерує від'єднаний Windows .bat скрипт безпечного самооновлення (UTF-8 без BOM)."""
     excl_list = " ".join(sorted(UPDATE_PRESERVE_FILES | {"debug.log", "cookies.txt"}))
-    zip_str = str(zip_path.resolve()) if zip_path is not None else ""
+    stage_s = _escape_bat_percent(str(stage_dir.resolve()))
+    payload_s = _escape_bat_percent(str(payload_root.resolve()))
+    app_s = _escape_bat_percent(str(target_app_dir.resolve()))
+    zip_s = _escape_bat_percent(str(zip_path.resolve())) if zip_path is not None else ""
     lines = [
         "@echo off",
         "chcp 65001 >nul",
-        "setlocal EnableExtensions",
+        "setlocal EnableExtensions DisableDelayedExpansion",
         f'set "OLD_PID={int(old_pid)}"',
-        f'set "STAGE_DIR={stage_dir.resolve()}"',
-        f'set "PAYLOAD_ROOT={payload_root.resolve()}"',
-        f'set "APP_DIR={target_app_dir.resolve()}"',
-        f'set "ZIP_FILE={zip_str}"',
+        f'set "STAGE_DIR={stage_s}"',
+        f'set "PAYLOAD_ROOT={payload_s}"',
+        f'set "APP_DIR={app_s}"',
+        f'set "ZIP_FILE={zip_s}"',
         "",
         'if "%OLD_PID%" NEQ "0" (',
-        "    for /L %%I in (1,1,35) do (",
-        '        tasklist /FI "PID eq %OLD_PID%" /NH 2>nul | findstr /R /C:"[ ][ ]*%OLD_PID%[ ]" >nul',
+        "    for /L %%I in (1,1,8) do (",
+        '        tasklist /FI "PID eq %OLD_PID%" /NH 2>nul | findstr /C:"%OLD_PID%" >nul',
         "        if errorlevel 1 goto :pid_done",
         "        ping 127.0.0.1 -n 2 >nul",
         "    )",
+        '    taskkill /F /T /PID %OLD_PID% >nul 2>&1',
+        "    ping 127.0.0.1 -n 2 >nul",
         ")",
         ":pid_done",
     ]
@@ -3475,14 +3587,21 @@ def build_apply_update_bat_script(
         )
     lines.extend(
         [
-            f'robocopy "%PAYLOAD_ROOT%" "%APP_DIR%" /E /IS /IT /IM /R:8 /W:1 /NFL /NDL /NJH /NJS /NP /XF {excl_list} >nul',
+            f'robocopy "%PAYLOAD_ROOT%" "%APP_DIR%" /E /IS /IT /IM /R:8 /W:1 /NFL /NDL /NJH /NJS /NP /XD "_internal" "browser_extension" /XF {excl_list} >nul',
+            'if exist "%PAYLOAD_ROOT%\\_internal" (',
+            '    robocopy "%PAYLOAD_ROOT%\\_internal" "%APP_DIR%\\_internal" /MIR /IS /IT /IM /R:3 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
+            ")",
+            'if exist "%PAYLOAD_ROOT%\\browser_extension" (',
+            '    robocopy "%PAYLOAD_ROOT%\\browser_extension" "%APP_DIR%\\browser_extension" /MIR /IS /IT /IM /R:3 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
+            ")",
         ]
     )
     if relaunch:
         lines.extend(
             [
                 'if exist "%APP_DIR%\\YoinkDL.exe" (',
-                '    start "" /D "%APP_DIR%" "%APP_DIR%\\YoinkDL.exe" --ignore-pid %OLD_PID%',
+                '    cd /d "%APP_DIR%"',
+                '    explorer.exe "%APP_DIR%\\YoinkDL.exe"',
                 ")",
             ]
         )
@@ -3556,7 +3675,21 @@ class Win32TrayController:
         self._stopping = False
         self._wndproc_ref: Any = None
         self._nid_data: Any = None
+        self._nid_lock = threading.Lock()
         self._msg_taskbar_created: int = 0
+
+    def remove_icon_sync(self) -> None:
+        """Synchronously delete tray icon (< 1 ms) to prevent ghost icons before os._exit(0)."""
+        if sys.platform != "win32":
+            return
+        with self._nid_lock:
+            nid = self._nid_data
+            self._nid_data = None
+        if nid is not None:
+            try:
+                ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(nid))
+            except Exception:
+                pass
 
     def start(self) -> None:
         if sys.platform != "win32":
@@ -3573,6 +3706,7 @@ class Win32TrayController:
         if sys.platform != "win32":
             return
         self._stopping = True
+        self.remove_icon_sync()
         hwnd = self._hwnd
         if hwnd:
             try:
@@ -3750,9 +3884,7 @@ class Win32TrayController:
                     shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(self._nid_data))
                 return 0
             elif msg == self.WM_CLOSE:
-                if self._nid_data is not None:
-                    shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self._nid_data))
-                    self._nid_data = None
+                self.remove_icon_sync()
                 user32.DestroyWindow(wintypes.HWND(hwnd))
                 return 0
             elif msg == self.WM_DESTROY:
@@ -6138,7 +6270,7 @@ class YoinkEngine:
             else:
                 fmt = f"bv*[height<={max_h}]+ba/b[height<={max_h}]/bv*+ba/b" if max_h else "bv*+ba/b"
             pp_arg = "Merger+ffmpeg:-an -movflags +faststart" if task.mute_audio else "Merger+ffmpeg:-movflags +faststart"
-            cmd.extend(["-f", fmt, "-S", "vcodec:h264,ext:mp4:m4a", "--merge-output-format", "mp4", "--postprocessor-args", pp_arg])
+            cmd.extend(["-f", fmt, "-S", "res,vcodec:h264,acodec:aac,ext:mp4:m4a", "--merge-output-format", "mp4", "--postprocessor-args", pp_arg])
 
         cmd.append(task.url)
         return cmd
@@ -6489,29 +6621,71 @@ class YoinkEngine:
                 rc, err_msg = self._run_ffmpeg_with_progress(cmd, tmp_out, clip_dur, queued_ref)
             elif task.clip_enabled and task.clip_output_mode == CLIP_OUT_10MB:
                 mute_eff = bool(task.mute_audio or not has_audio)
-                audio_kbps = 0 if mute_eff else (96 if clip_dur <= 180 else 64)
-                video_kbps = max(120, min(12_000, int((9.4 * 8192.0) / max(0.5, clip_dur)) - audio_kbps))
+                plan = plan_under_10mb_encode(
+                    clip_dur,
+                    mute_audio=mute_eff,
+                    user_max_h=max_h if (need_scale and max_h) else None,
+                )
+                audio_kbps = int(plan["audio_kbps"])
+                audio_ch = int(plan["audio_channels"])
+                video_kbps = int(plan["video_kbps"])
+                eff_max_h: int | None = plan["scale_max_h"]
+                if plan["low_quality_warning"]:
+                    self._log(
+                        f"⚠ [Стиснення ≤ 10 МБ] Відео дуже довге ({clip_dur:.0f} с): "
+                        f"для ліміту 10 МБ якість буде мінімальною ({video_kbps} kbps, ≤360p)."
+                    )
                 primary_enc = self._get_active_video_encoder(task.gpu_accel)
                 encoders = [primary_enc] if primary_enc == "libx264" else [primary_enc, "libx264"]
                 pre_ss = max(0.0, s_sec - 4.0)
                 post_ss = max(0.0, s_sec - pre_ss)
-                for idx_e, enc in enumerate(encoders):
-                    if idx_e > 0:
-                        self._log(f"[Стиснення ≤ 10 МБ] Кодер {encoders[0]} не спрацював — fallback на libx264...")
-                    cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
-                    if pre_ss > 0.001:
-                        cmd.extend(["-ss", f"{pre_ss:.3f}"])
-                    cmd.extend(["-i", str(src_path)])
-                    if post_ss > 0.001:
-                        cmd.extend(["-ss", f"{post_ss:.3f}"])
-                    cmd.extend(["-t", f"{clip_dur:.3f}", "-map", "0:v:0", "-vf", f"scale=-2:{max_h}" if (need_scale and max_h) else "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
-                    cmd.extend(build_video_encoder_args(enc, video_kbps=video_kbps))
-                    cmd.extend(["-an"] if mute_eff else ["-map", "0:a:0?", "-c:a", "aac", "-b:a", f"{audio_kbps}k"])
-                    cmd.extend(["-map_metadata", "0", "-map_chapters", "-1", "-movflags", "+faststart"])
-                    rc, err_msg = self._run_ffmpeg_with_progress(cmd, tmp_out, clip_dur, queued_ref)
-                    if (rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0) or self.cancel_requested or self.cancel_event.is_set():
-                        break
-                    tmp_out.unlink(missing_ok=True)
+
+                def _run_local_10mb_pass(pass_v_kbps: int, pass_max_h: int | None, pass_label: str) -> tuple[int, str, str]:
+                    vf_arg = build_under_10mb_vf(pass_max_h)
+                    scale_note = f", ≤{pass_max_h}p" if pass_max_h else ""
+                    self._set_status(f"Стиснення ≤ 10 МБ {pass_label}({primary_enc}, ~{pass_v_kbps} kbps{scale_note})...", "text")
+                    last_rc, last_err, used_enc = -1, "", primary_enc
+                    for idx_e, enc in enumerate(encoders):
+                        if idx_e > 0:
+                            self._log(f"[Стиснення ≤ 10 МБ] Кодер {encoders[0]} не спрацював — fallback на libx264...")
+                        cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
+                        if pre_ss > 0.001:
+                            cmd.extend(["-ss", f"{pre_ss:.3f}"])
+                        cmd.extend(["-i", str(src_path)])
+                        if post_ss > 0.001:
+                            cmd.extend(["-ss", f"{post_ss:.3f}"])
+                        cmd.extend(["-t", f"{clip_dur:.3f}", "-map", "0:v:0", "-vf", vf_arg])
+                        cmd.extend(build_video_encoder_args(enc, video_kbps=pass_v_kbps))
+                        if mute_eff:
+                            cmd.append("-an")
+                        else:
+                            a_args = ["-map", "0:a:0?", "-c:a", "aac", "-b:a", f"{audio_kbps}k"]
+                            if audio_ch == 1:
+                                a_args.extend(["-ac", "1"])
+                            cmd.extend(a_args)
+                        cmd.extend(["-map_metadata", "0", "-map_chapters", "-1", "-movflags", "+faststart"])
+                        last_rc, last_err = self._run_ffmpeg_with_progress(cmd, tmp_out, clip_dur, queued_ref)
+                        used_enc = enc
+                        if (last_rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0) or self.cancel_requested or self.cancel_event.is_set():
+                            break
+                        tmp_out.unlink(missing_ok=True)
+                    return last_rc, last_err, used_enc
+
+                rc, err_msg, used_enc = _run_local_10mb_pass(video_kbps, eff_max_h, "")
+                if rc == 0 and tmp_out.is_file() and not (self.cancel_requested or self.cancel_event.is_set()):
+                    actual_mb = os.path.getsize(tmp_out) / (1024 * 1024)
+                    if actual_mb > 9.90:
+                        retry_kbps = max(64, int(video_kbps * (9.2 / actual_mb)))
+                        retry_h = step_down_height(eff_max_h)
+                        self._log(
+                            f"[Стиснення ≤ 10 МБ] Прохід 1: {actual_mb:.2f} МБ (> 9.90 МБ) — "
+                            f"авто-повтор ({retry_kbps} kbps, ≤{retry_h}p)..."
+                        )
+                        tmp_out.unlink(missing_ok=True)
+                        rc, err_msg, used_enc = _run_local_10mb_pass(retry_kbps, retry_h, "[повтор] ")
+                    if rc == 0 and tmp_out.is_file():
+                        final_mb = os.path.getsize(tmp_out) / (1024 * 1024)
+                        self._log(f"[Стиснення ≤ 10 МБ] Фінальний розмір ({used_enc}): {final_mb:.2f} МБ")
             else:
                 mute_eff = bool(task.mute_audio or not has_audio)
                 can_copy = v_codec in ("h264", "avc1") and not need_scale and (not task.clip_enabled or bool(task.fast_cut))
@@ -7114,41 +7288,86 @@ class YoinkEngine:
         if probed > 0.1:
             duration = probed
 
-        if src.stat().st_size / (1024 * 1024) <= 9.5 and src.suffix.lower() == ".mp4":
+        if os.path.getsize(src) / (1024 * 1024) <= 9.5 and src.suffix.lower() == ".mp4":
             self._ensure_mp4_faststart(str(src), ffmpeg_exe, mute_audio=mute_audio, is_clip=True)
             return str(src)
 
-        audio_kbps = 0 if mute_audio else (96 if duration <= 180 else 64)
-        video_kbps = max(120, min(12_000, int((9.4 * 8192.0) / max(0.5, duration)) - audio_kbps))
+        plan = plan_under_10mb_encode(duration, mute_audio=mute_audio)
+        audio_kbps = int(plan["audio_kbps"])
+        audio_ch = int(plan["audio_channels"])
+        video_kbps = int(plan["video_kbps"])
+        eff_max_h: int | None = plan["scale_max_h"]
+        if plan["low_quality_warning"]:
+            self._log(
+                f"⚠ [Стиснення ≤ 10 МБ] Відео дуже довге ({duration:.0f} с): "
+                f"для ліміту 10 МБ якість буде мінімальною ({video_kbps} kbps, ≤360p)."
+            )
+
         primary_enc = self._get_active_video_encoder(use_gpu)
         encoders = [primary_enc] if primary_enc == "libx264" else [primary_enc, "libx264"]
         stem = src.stem.rstrip(". ") or "clip"
         tmp_out = src.with_name(f"{stem}.{os.getpid()}_{threading.get_ident()}.temp.mp4")
 
-        self._emit_progress(85.0, indeterminate=True, stats="≤ 10 МБ", force=True)
-        self._set_status(f"Стиснення ≤ 10 МБ ({primary_enc}, ~{video_kbps} kbps)...", "text")
-        for enc in encoders:
-            cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src)]
-            cmd.extend(build_video_encoder_args(enc, video_kbps=video_kbps))
-            cmd.extend(["-an"] if mute_audio else ["-c:a", "aac", "-b:a", f"{audio_kbps}k"])
-            cmd.extend(["-map_chapters", "-1", "-movflags", "+faststart", str(tmp_out)])
-            proc: subprocess.Popen | None = None
-            try:
-                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
-                self._register_proc(proc)
-                proc.wait()
-                if int(proc.returncode or 0) == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
-                    out_mp4 = src if src.suffix.lower() == ".mp4" else src.with_name(stem + ".mp4")
-                    safe_atomic_replace(tmp_out, out_mp4)
-                    if src != out_mp4 and src.exists():
-                        src.unlink(missing_ok=True)
-                    self._log(f"[Стиснення ≤ 10 МБ] Готово ({enc}): {out_mp4.name} ({out_mp4.stat().st_size / (1024 * 1024):.2f} МБ)")
-                    return str(out_mp4)
-            finally:
-                if proc is not None:
-                    self._unregister_proc(proc)
+        def _encode_pass(pass_v_kbps: int, pass_max_h: int | None, pass_label: str) -> str | None:
+            vf_arg = build_under_10mb_vf(pass_max_h)
+            scale_note = f", ≤{pass_max_h}p" if pass_max_h else ""
+            self._emit_progress(85.0, indeterminate=True, stats="≤ 10 МБ", force=True)
+            self._set_status(f"Стиснення ≤ 10 МБ {pass_label}({primary_enc}, ~{pass_v_kbps} kbps{scale_note})...", "text")
+            for idx_e, enc in enumerate(encoders):
+                if idx_e > 0:
+                    self._log(f"[Стиснення ≤ 10 МБ] Кодер {encoders[0]} не спрацював — fallback на libx264...")
                 tmp_out.unlink(missing_ok=True)
-        return None
+                cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-vf", vf_arg]
+                cmd.extend(build_video_encoder_args(enc, video_kbps=pass_v_kbps))
+                if mute_audio:
+                    cmd.append("-an")
+                else:
+                    a_args = ["-c:a", "aac", "-b:a", f"{audio_kbps}k"]
+                    if audio_ch == 1:
+                        a_args.extend(["-ac", "1"])
+                    cmd.extend(a_args)
+                cmd.extend(["-map_chapters", "-1", "-movflags", "+faststart", str(tmp_out)])
+                proc: subprocess.Popen | None = None
+                try:
+                    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+                    self._register_proc(proc)
+                    proc.wait()
+                    if int(proc.returncode or 0) == 0 and tmp_out.is_file() and os.path.getsize(tmp_out) > 0:
+                        return enc
+                finally:
+                    if proc is not None:
+                        self._unregister_proc(proc)
+            tmp_out.unlink(missing_ok=True)
+            return None
+
+        try:
+            used_enc = _encode_pass(video_kbps, eff_max_h, "")
+            if used_enc is None:
+                return None
+
+            actual_mb = os.path.getsize(tmp_out) / (1024 * 1024)
+            if actual_mb > 9.90 and not (self.cancel_requested or self.cancel_event.is_set()):
+                retry_kbps = max(64, int(video_kbps * (9.2 / actual_mb)))
+                retry_h = step_down_height(eff_max_h)
+                self._log(
+                    f"[Стиснення ≤ 10 МБ] Прохід 1: {actual_mb:.2f} МБ (> 9.90 МБ) — "
+                    f"авто-повтор ({retry_kbps} kbps, ≤{retry_h}p)..."
+                )
+                retry_enc = _encode_pass(retry_kbps, retry_h, "[повтор] ")
+                if retry_enc is None:
+                    return None
+                used_enc = retry_enc
+                actual_mb = os.path.getsize(tmp_out) / (1024 * 1024)
+
+            out_mp4 = src if src.suffix.lower() == ".mp4" else src.with_name(stem + ".mp4")
+            safe_atomic_replace(tmp_out, out_mp4)
+            if src != out_mp4 and src.exists():
+                src.unlink(missing_ok=True)
+            final_mb = os.path.getsize(out_mp4) / (1024 * 1024)
+            self._log(f"[Стиснення ≤ 10 МБ] Готово ({used_enc}): {out_mp4.name} ({final_mb:.2f} МБ)")
+            return str(out_mp4)
+        finally:
+            tmp_out.unlink(missing_ok=True)
 
     def _ensure_mp4_faststart(self, mp4_file: str, ffmpeg_exe: str, mute_audio: bool = False, is_clip: bool = False) -> None:
         src = Path(mp4_file)
@@ -7511,6 +7730,12 @@ class YoinkEngine:
                     raise InterruptedError("Завантаження скасовано користувачем.")
                 zip_path.unlink(missing_ok=True)
                 part_path.rename(zip_path)
+
+                if info.asset_sha256:
+                    self._emit("update_progress", {"fraction": 0.93, "text": "Перевірка SHA-256 цілісності архіву...", "done": False, "error": "", "cancelled": False})
+                    if not verify_file_sha256(zip_path, info.asset_sha256):
+                        zip_path.unlink(missing_ok=True)
+                        raise ValueError("Помилка цілісності SHA-256: контрольна сума архіву оновлення не збігається з GitHub.")
 
                 self._emit("update_progress", {"fraction": 0.95, "text": "Перевірка цілісності ZIP та розпакування...", "done": False, "error": "", "cancelled": False})
                 app_dir = get_app_dir()
