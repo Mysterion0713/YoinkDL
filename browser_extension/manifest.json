@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "YoinkDL — Завантажувач відео та аудіо",
+  "short_name": "YoinkDL",
+  "version": "8.3.0",
+  "description": "Фонове завантаження відео (MP4) й аудіо (MP3 / M4A), авторозпізнавання стрічки TikTok, відправка в Telegram та обрізка в YoinkDL.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8ExtUq29nSzqiRk3+1D6Inn813/Aepsz4He4TmRhI6w+uPfpSDJUW69AzTr4a8O5yV/QwFBKrbVvQSNSVb8zudvC0iiPdasaAu+14pvo14gUv93/JzUw9K1K61uWrMvAZXV34MK9Z+IIx4EviieNYiCADDEVYD6dvCL2IRCk0eiJdAg9xHJZZy032UgmUt+ItF5MbHsC1+vkvp9DbuPwqcBvGvXUKJ+HZgw7ZW4hmDB73Ks4nuz0DACxKQXKJNLpSo5OAC1eFMmizaU8UMnp/xIrOeAO9pjwVA0JNyEaqKfeYALRMvYX69Mv9143MXHP1zy2/LpHF45mRN8vzUM6TQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "activeTab",
+    "tabs",
+    "scripting",
+    "storage",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "*://*.tiktok.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "YoinkDL — Завантажити відео / аудіо",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

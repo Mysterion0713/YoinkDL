@@ -1,0 +1,53 @@
+# Build & PyInstaller outputs
+dist/
+build/
+_portable_bins/
+_ext_tools_stash*/
+
+# Release archives & binaries (never commit executables or archives)
+*.zip
+*.zip.tmp
+*.part
+*.7z
+*.rar
+*.exe
+*.dll
+*.pyd
+*.so
+
+# User configuration, history, logs & cookies (private local state)
+config.json
+history.json
+yoinkdl_native_host.json
+debug.log
+*.log
+cookies.txt
+*cookies*.txt
+*.cookies
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+.env.*
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Temporary / scratch / local test files
+scratch/
+tmp/
+temp/
+test_*.py
+*_test.py
+
+# OS / IDE metadata
+Thumbs.db
+Desktop.ini
+.DS_Store
+.idea/
+.vscode/
