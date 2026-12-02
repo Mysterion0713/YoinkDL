@@ -1779,6 +1779,43 @@ def is_chrome_cookie_lock_error(text: str) -> bool:
     )
 
 
+def is_preprocessing_conversion_error(text: str) -> bool:
+    """Перевіряє, чи сталася помилка конвертації на етапі Preprocessing у yt-dlp."""
+    return "preprocessing: conversion failed" in (text or "").lower()
+
+
+def summarize_ytdlp_error_badge(
+    err_text: str, return_code: int | None = None, chrome_cookie_locked: bool = False
+) -> str:
+    """Формує короткий інформативний код/опис помилки для правої мітки стану."""
+    if chrome_cookie_locked or is_chrome_cookie_lock_error(err_text or ""):
+        return "Cookies заблоковано"
+    raw = (err_text or "").strip()
+    low = raw.lower()
+    m_http = re.search(r"http error\s+(\d{3})", low)
+    if m_http:
+        return f"HTTP {m_http.group(1)}"
+    if is_preprocessing_conversion_error(low):
+        return f"Preprocessing (код {return_code})" if return_code else "Preprocessing"
+    if "account authentication is required" in low or "login required" in low or "sign in" in low:
+        return "Потрібен вхід (Cookies)"
+    if "private video" in low or "is private" in low:
+        return "Приватне медіа"
+    if "unavailable" in low or "has been removed" in low:
+        return "Медіа недоступне"
+    if "unsupported url" in low:
+        return "Непідтримуваний URL"
+    if "too many requests" in low:
+        return "HTTP 429 (ліміт)"
+    if "403 forbidden" in low:
+        return "HTTP 403"
+    if "timed out" in low or "timeout" in low:
+        return "Таймаут"
+    if return_code is not None and return_code != 0:
+        return f"Код {return_code}"
+    return "Збій виконання"
+
+
 def is_log_error_message(message: str) -> bool:
     """Визначає, чи є рядок журналу повідомленням про помилку (для підсвічування згорнутого журналу)."""
     stripped = (message or "").strip()
@@ -11186,6 +11223,7 @@ class YoinkDLApp(ctk.CTk):
         ytdlp_exe: Path,
         task: QueueItem,
         use_impersonate_chrome: bool,
+        embed_thumbnail: bool = True,
     ) -> list[str]:
         tmpl_str = TEMPLATE_MAP.get(task.filename_template, "%(title).180B.%(ext)s")
         if (
@@ -11215,25 +11253,34 @@ class YoinkDLApp(ctk.CTk):
             "--print",
             "after_move:YOINK_FINAL_FILE|%(filepath)s",
             "--embed-metadata",
-            "--embed-thumbnail",
-            "--convert-thumbnails",
-            "jpg",
-            "--concurrent-fragments",
-            "4",
-            "--retries",
-            "5",
-            "--fragment-retries",
-            "5",
-            "--progress-template",
-            (
-                "download:YOINK_PROGRESS|"
-                "%(progress._percent_str)s|"
-                "%(progress._speed_str)s|"
-                "%(progress._eta_str)s"
-            ),
-            "-o",
-            output_template,
         ]
+        if embed_thumbnail:
+            cmd.extend(
+                [
+                    "--embed-thumbnail",
+                    "--convert-thumbnails",
+                    "jpg",
+                ]
+            )
+        cmd.extend(
+            [
+                "--concurrent-fragments",
+                "4",
+                "--retries",
+                "5",
+                "--fragment-retries",
+                "5",
+                "--progress-template",
+                (
+                    "download:YOINK_PROGRESS|"
+                    "%(progress._percent_str)s|"
+                    "%(progress._speed_str)s|"
+                    "%(progress._eta_str)s"
+                ),
+                "-o",
+                output_template,
+            ]
+        )
         cmd.extend(build_js_runtime_args())
 
         if task.allow_playlist:
@@ -11360,6 +11407,8 @@ class YoinkDLApp(ctk.CTk):
         last_success = False
         last_msg = "Завантаження завершено успішно!"
         last_already_exists = False
+        self._last_download_warning = ""
+        self._last_download_err_badge = ""
         max_workers = max(1, min(3, int(max_workers)))
 
         try:
@@ -11448,11 +11497,21 @@ class YoinkDLApp(ctk.CTk):
                         )
                 finally:
                     executor.shutdown(wait=False, cancel_futures=True)
+        except Exception as exc:
+            self._debug_log("DOWNLOAD_EXC", f"Неочікуваний збій воркера: {traceback.format_exc()}")
+            last_success = False
+            last_msg = f"Внутрішня помилка завантаження: {exc}"
+            last_already_exists = False
+            self._last_download_warning = ""
+            self._last_download_err_badge = type(exc).__name__
         finally:
-            self._post_ui(self._finish_download,
+            self._post_ui(
+                self._finish_download,
                 last_success,
                 last_msg,
                 last_already_exists,
+                getattr(self, "_last_download_warning", ""),
+                getattr(self, "_last_download_err_badge", ""),
             )
 
     def _register_proc(self, proc: subprocess.Popen) -> None:
@@ -11479,6 +11538,8 @@ class YoinkDLApp(ctk.CTk):
         """Завантаження публічного треку Suno (повний трек або фрагмент) через ffmpeg.exe з обкладинкою та метаданими."""
         os.makedirs(task.output_dir, exist_ok=True)
         self._session_output_dirs.add(task.output_dir)
+        self._last_download_warning = ""
+        self._last_download_err_badge = ""
 
         ffmpeg_exe = self.ffmpeg_path or find_ffmpeg()
         if not ffmpeg_exe:
@@ -12008,6 +12069,8 @@ class YoinkDLApp(ctk.CTk):
 
         os.makedirs(task.output_dir, exist_ok=True)
         self._session_output_dirs.add(task.output_dir)
+        self._last_download_warning = ""
+        self._last_download_err_badge = ""
         out_dir_path = Path(task.output_dir)
 
         info_loc, _, _, _, _ = inspect_local_media_file(
@@ -12353,6 +12416,8 @@ class YoinkDLApp(ctk.CTk):
 
         os.makedirs(task.output_dir, exist_ok=True)
         self._session_output_dirs.add(task.output_dir)
+        self._last_download_warning = ""
+        self._last_download_err_badge = ""
 
         prefix = "[Черга] " if is_queued else ""
         self._post_ui(self._set_indeterminate, True)
@@ -12515,6 +12580,8 @@ class YoinkDLApp(ctk.CTk):
 
         os.makedirs(task.output_dir, exist_ok=True)
         self._session_output_dirs.add(task.output_dir)
+        self._last_download_warning = ""
+        self._last_download_err_badge = ""
 
         try:
             pre_existing_files = set(os.listdir(task.output_dir))
@@ -12575,20 +12642,6 @@ class YoinkDLApp(ctk.CTk):
                 use_impersonate = True
                 self._post_ui(self._log, "TikTok: увімкнено --impersonate chrome")
 
-        cmd = self._build_ytdlp_command(
-            ytdlp_exe=ytdlp_exe,
-            task=task,
-            use_impersonate_chrome=use_impersonate,
-        )
-
-        last_error_line = ""
-        recent_output: deque[str] = deque(maxlen=15)
-        chrome_cookie_locked = False
-        already_downloaded = False
-        early_exists_abort = False
-        detected_filepath: str | None = None
-        detected_title: str = task.title
-
         def _expected_final_candidates(raw_target: str) -> list[Path]:
             p = Path(raw_target)
             stem_clean = re.sub(r"\.f\d+$", "", p.stem)
@@ -12608,140 +12661,163 @@ class YoinkDLApp(ctk.CTk):
                     cands.append(p.with_name(cl + ext))
             return cands
 
-        proc: subprocess.Popen | None = None
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=make_utf8_env(),
-                creationflags=CREATE_NO_WINDOW,
+        def _run_ytdlp_attempt(embed_thumbnail: bool = True) -> dict[str, Any]:
+            cmd = self._build_ytdlp_command(
+                ytdlp_exe=ytdlp_exe,
+                task=task,
+                use_impersonate_chrome=use_impersonate,
+                embed_thumbnail=embed_thumbnail,
             )
-            self._register_proc(proc)
+            state: dict[str, Any] = {
+                "return_code": -1,
+                "early_exists_abort": False,
+                "already_downloaded": False,
+                "chrome_cookie_locked": False,
+                "detected_filepath": None,
+                "detected_title": task.title,
+                "last_error_line": "",
+                "recent_output": deque(maxlen=15),
+                "launch_error": None,
+            }
+            proc: subprocess.Popen | None = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=make_utf8_env(),
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                self._register_proc(proc)
 
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    if self.cancel_requested or self.cancel_event.is_set():
+                        kill_process_tree(proc, non_blocking=False)
+                        break
+
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+
+                    if line.startswith("YOINK_PROGRESS|"):
+                        self._post_ui(self._handle_progress_line, line, task if is_queued else None)
+                        continue
+
+                    if line.startswith("YOINK_TARGET_FILE|"):
+                        tgt_str = line.split("|", 1)[1].strip()
+                        if tgt_str:
+                            state["detected_filepath"] = tgt_str
+                            stem_t = re.sub(r"\.f\d+$", "", Path(tgt_str).stem)
+                            if stem_t:
+                                state["detected_title"] = stem_t
+                            if not task.allow_overwrite and not task.allow_playlist:
+                                for cand_p in _expected_final_candidates(tgt_str):
+                                    if cand_p.name in pre_existing_files and cand_p.is_file():
+                                        state["already_downloaded"] = True
+                                        state["early_exists_abort"] = True
+                                        state["detected_filepath"] = str(cand_p)
+                                        kill_process_tree(proc, non_blocking=False)
+                                        break
+                                if state["early_exists_abort"]:
+                                    break
+                        continue
+
+                    if line.startswith("YOINK_FINAL_FILE|"):
+                        fin_str = line.split("|", 1)[1].strip()
+                        if fin_str:
+                            state["detected_filepath"] = fin_str
+                            stem_f = Path(fin_str).stem
+                            if stem_f:
+                                state["detected_title"] = stem_f
+                        continue
+
+                    state["recent_output"].append(line)
+
+                    # Визначення кількості елементів плейлиста та поточного номера (X/Y)
+                    m_pl_item = re.search(
+                        r"\[download\]\s+Downloading\s+(?:item|video)\s+(\d+)\s+of\s+(\d+)",
+                        line,
+                        re.IGNORECASE,
+                    )
+                    if m_pl_item:
+                        cur_idx = int(m_pl_item.group(1))
+                        tot_cnt = int(m_pl_item.group(2))
+                        self._post_ui(self._on_playlist_item_progress, cur_idx, tot_cnt)
+                        continue
+
+                    m_pl_total = re.search(
+                        r"Playlist\s+.+?:\s+Downloading\s+(\d+)\s+(?:items|videos)",
+                        line,
+                        re.IGNORECASE,
+                    )
+                    if m_pl_total:
+                        tot_cnt = int(m_pl_total.group(1))
+                        if tot_cnt > 0:
+                            self._post_ui(self._on_playlist_item_progress, 0, tot_cnt)
+
+                    if is_chrome_cookie_lock_error(line):
+                        state["chrome_cookie_locked"] = True
+
+                    if (
+                        "has already been downloaded" in line
+                        or "File is already downloaded" in line
+                        or ("already exists" in line.lower() and not task.allow_overwrite)
+                    ):
+                        state["already_downloaded"] = True
+                        m_already = re.search(
+                            r"\[download\]\s+(.+?)\s+has already been downloaded", line
+                        )
+                        if m_already:
+                            cand = m_already.group(1).strip().strip('"')
+                            if os.path.exists(cand):
+                                state["detected_filepath"] = cand
+
+                    if "[Merger] Merging formats into" in line:
+                        m_merge = re.search(r'Merging formats into\s+"(.+?)"', line)
+                        if m_merge:
+                            state["detected_filepath"] = m_merge.group(1)
+                    elif "[ExtractAudio] Destination:" in line:
+                        state["detected_filepath"] = line.split("Destination:", 1)[1].strip()
+                    elif "[download] Destination:" in line:
+                        dest = line.split("Destination:", 1)[1].strip()
+                        state["detected_filepath"] = dest
+                        stem = Path(dest).stem
+                        clean_stem = re.sub(r"\.f\d+$", "", stem)
+                        if clean_stem:
+                            state["detected_title"] = clean_stem
+
+                    if line.startswith("ERROR:"):
+                        state["last_error_line"] = line
+
+                    self._post_ui(self._handle_ytdlp_log_line, line)
+
                 if self.cancel_requested or self.cancel_event.is_set():
                     kill_process_tree(proc, non_blocking=False)
-                    break
+                    state["return_code"] = -1
+                elif state["early_exists_abort"]:
+                    state["return_code"] = 0
+                else:
+                    state["return_code"] = proc.wait()
+            except FileNotFoundError:
+                state["launch_error"] = "Не знайдено yt-dlp.exe. Натисніть «Оновити yt-dlp»."
+            except Exception as exc:
+                if not (self.cancel_requested or self.cancel_event.is_set()):
+                    state["launch_error"] = f"Помилка запуску: {exc}"
+                state["return_code"] = -1
+            finally:
+                if proc is not None:
+                    self._unregister_proc(proc)
+            return state
 
-                line = raw_line.strip()
-                if not line:
-                    continue
-
-                if line.startswith("YOINK_PROGRESS|"):
-                    self._post_ui(self._handle_progress_line, line, task if is_queued else None)
-                    continue
-
-                if line.startswith("YOINK_TARGET_FILE|"):
-                    tgt_str = line.split("|", 1)[1].strip()
-                    if tgt_str:
-                        detected_filepath = tgt_str
-                        stem_t = re.sub(r"\.f\d+$", "", Path(tgt_str).stem)
-                        if stem_t:
-                            detected_title = stem_t
-                        if not task.allow_overwrite and not task.allow_playlist:
-                            for cand_p in _expected_final_candidates(tgt_str):
-                                if cand_p.name in pre_existing_files and cand_p.is_file():
-                                    already_downloaded = True
-                                    early_exists_abort = True
-                                    detected_filepath = str(cand_p)
-                                    kill_process_tree(proc, non_blocking=False)
-                                    break
-                            if early_exists_abort:
-                                break
-                    continue
-
-                if line.startswith("YOINK_FINAL_FILE|"):
-                    fin_str = line.split("|", 1)[1].strip()
-                    if fin_str:
-                        detected_filepath = fin_str
-                        stem_f = Path(fin_str).stem
-                        if stem_f:
-                            detected_title = stem_f
-                    continue
-
-                recent_output.append(line)
-
-                # Визначення кількості елементів плейлиста та поточного номера (X/Y)
-                m_pl_item = re.search(
-                    r"\[download\]\s+Downloading\s+(?:item|video)\s+(\d+)\s+of\s+(\d+)",
-                    line,
-                    re.IGNORECASE,
-                )
-                if m_pl_item:
-                    cur_idx = int(m_pl_item.group(1))
-                    tot_cnt = int(m_pl_item.group(2))
-                    self._post_ui(self._on_playlist_item_progress, cur_idx, tot_cnt)
-                    continue
-
-                m_pl_total = re.search(
-                    r"Playlist\s+.+?:\s+Downloading\s+(\d+)\s+(?:items|videos)",
-                    line,
-                    re.IGNORECASE,
-                )
-                if m_pl_total:
-                    tot_cnt = int(m_pl_total.group(1))
-                    if tot_cnt > 0:
-                        self._post_ui(self._on_playlist_item_progress, 0, tot_cnt)
-
-                if is_chrome_cookie_lock_error(line):
-                    chrome_cookie_locked = True
-
-                if (
-                    "has already been downloaded" in line
-                    or "File is already downloaded" in line
-                    or ("already exists" in line.lower() and not task.allow_overwrite)
-                ):
-                    already_downloaded = True
-                    m_already = re.search(
-                        r"\[download\]\s+(.+?)\s+has already been downloaded", line
-                    )
-                    if m_already:
-                        cand = m_already.group(1).strip().strip('"')
-                        if os.path.exists(cand):
-                            detected_filepath = cand
-
-                if "[Merger] Merging formats into" in line:
-                    m_merge = re.search(r'Merging formats into\s+"(.+?)"', line)
-                    if m_merge:
-                        detected_filepath = m_merge.group(1)
-                elif "[ExtractAudio] Destination:" in line:
-                    detected_filepath = line.split("Destination:", 1)[1].strip()
-                elif "[download] Destination:" in line:
-                    dest = line.split("Destination:", 1)[1].strip()
-                    detected_filepath = dest
-                    stem = Path(dest).stem
-                    clean_stem = re.sub(r"\.f\d+$", "", stem)
-                    if clean_stem:
-                        detected_title = clean_stem
-
-                if line.startswith("ERROR:"):
-                    last_error_line = line
-
-                self._post_ui(self._handle_ytdlp_log_line, line)
-
-            if self.cancel_requested or self.cancel_event.is_set():
-                kill_process_tree(proc, non_blocking=False)
-                return_code = -1
-            elif early_exists_abort:
-                return_code = 0
-            else:
-                return_code = proc.wait()
-        except FileNotFoundError:
-            return False, "Не знайдено yt-dlp.exe. Натисніть «Оновити yt-dlp».", False
-        except Exception as exc:
-            if not (self.cancel_requested or self.cancel_event.is_set()):
-                return False, f"Помилка запуску: {exc}", False
-            return_code = -1
-        finally:
-            if proc is not None:
-                self._unregister_proc(proc)
+        attempt = _run_ytdlp_attempt(embed_thumbnail=True)
+        if attempt["launch_error"]:
+            return False, str(attempt["launch_error"]), False
 
         if self.cancel_requested or self.cancel_event.is_set():
             time.sleep(0.3)
@@ -12750,6 +12826,87 @@ class YoinkDLApp(ctk.CTk):
                 extra_dir=task.output_dir, preserve_active_preview=True
             )
             return False, "Скасовано. Тимчасові файли видалено.", False
+
+        return_code = int(attempt["return_code"])
+        early_exists_abort = bool(attempt["early_exists_abort"])
+        already_downloaded = bool(attempt["already_downloaded"])
+        chrome_cookie_locked = bool(attempt["chrome_cookie_locked"])
+        detected_filepath = attempt["detected_filepath"]
+        detected_title = str(attempt["detected_title"] or task.title)
+        last_error_line = str(attempt["last_error_line"] or "")
+        recent_output: deque[str] = attempt["recent_output"]
+
+        err_combined = "\n".join(recent_output)
+        if return_code != 0 and is_preprocessing_conversion_error(err_combined):
+            assembled_file = self._resolve_fresh_assembled_file(
+                task.output_dir, pre_existing_files, detected_filepath, start_time
+            )
+            if assembled_file:
+                self._debug_log(
+                    "DOWNLOAD_WARN",
+                    f"yt-dlp повернув code={return_code}, але цільовий файл зібрано ({assembled_file}): "
+                    f"{format_log_tail(recent_output)}",
+                )
+                self._post_ui(
+                    self._log,
+                    f"⚠ Помилка підготовчої обробки обкладинки збережена в журналі, "
+                    f"але цільовий файл успішно зібрано: {Path(assembled_file).name}",
+                )
+                self._last_download_warning = f"Preprocessing (код {return_code})"
+                detected_filepath = assembled_file
+                return_code = 0
+            else:
+                self._debug_log(
+                    "DOWNLOAD_WARN",
+                    f"Preprocessing Conversion failed (code={return_code}); повтор без обкладинки: "
+                    f"{format_log_tail(recent_output)}",
+                )
+                self._post_ui(
+                    self._log,
+                    "↻ Помилка конвертації обкладинки (Preprocessing: Conversion failed!). "
+                    "Повторне завантаження без --embed-thumbnail --convert-thumbnails jpg...",
+                )
+                self._cleanup_temp_files(task.output_dir, pre_existing_files, start_time)
+                retry_attempt = _run_ytdlp_attempt(embed_thumbnail=False)
+                if retry_attempt["launch_error"]:
+                    return False, str(retry_attempt["launch_error"]), False
+
+                if self.cancel_requested or self.cancel_event.is_set():
+                    time.sleep(0.3)
+                    self._cleanup_temp_files(task.output_dir, pre_existing_files, start_time)
+                    self._cleanup_session_junk(
+                        extra_dir=task.output_dir, preserve_active_preview=True
+                    )
+                    return False, "Скасовано. Тимчасові файли видалено.", False
+
+                return_code = int(retry_attempt["return_code"])
+                early_exists_abort = bool(retry_attempt["early_exists_abort"])
+                already_downloaded = bool(retry_attempt["already_downloaded"])
+                chrome_cookie_locked = bool(retry_attempt["chrome_cookie_locked"])
+                detected_filepath = retry_attempt["detected_filepath"]
+                detected_title = str(retry_attempt["detected_title"] or task.title)
+                last_error_line = str(retry_attempt["last_error_line"] or "")
+                recent_output = retry_attempt["recent_output"]
+                err_combined = "\n".join(recent_output)
+                if return_code == 0:
+                    self._last_download_warning = "обкладинку пропущено"
+                elif is_preprocessing_conversion_error(err_combined):
+                    assembled_retry = self._resolve_fresh_assembled_file(
+                        task.output_dir, pre_existing_files, detected_filepath, start_time
+                    )
+                    if assembled_retry:
+                        self._debug_log(
+                            "DOWNLOAD_WARN",
+                            f"Повторне завантаження повернуло code={return_code}, але файл зібрано ({assembled_retry}): "
+                            f"{format_log_tail(recent_output)}",
+                        )
+                        self._post_ui(
+                            self._log,
+                            f"⚠ Цільовий файл успішно зібрано попри помилку в журналі: {Path(assembled_retry).name}",
+                        )
+                        self._last_download_warning = f"Preprocessing (код {return_code})"
+                        detected_filepath = assembled_retry
+                        return_code = 0
 
         if return_code == 0:
             if early_exists_abort:
@@ -12856,10 +13013,13 @@ class YoinkDLApp(ctk.CTk):
             f"yt-dlp збій (code={return_code}, mode={mode_desc}, target={detected_filepath or task.output_dir}): "
             f"{format_log_tail(recent_output)}",
         )
+        err_combined = "\n".join(recent_output)
+        self._last_download_err_badge = summarize_ytdlp_error_badge(
+            err_combined, return_code=return_code, chrome_cookie_locked=chrome_cookie_locked
+        )
         if chrome_cookie_locked:
             return False, CHROME_COOKIE_LOCK_HINT, False
 
-        err_combined = "\n".join(recent_output)
         if should_fallback_to_gallery_dl(err_combined, task.url):
             self._post_ui(
                 self._log,
@@ -13358,6 +13518,69 @@ class YoinkDLApp(ctk.CTk):
             pass
         return None
 
+    def _resolve_fresh_assembled_file(
+        self,
+        output_dir: str,
+        pre_existing_files: set[str],
+        detected_filepath: str | None,
+        start_time: float,
+    ) -> str | None:
+        """
+        Перевіряє, чи зібрано валідний цільовий медіафайл під час поточного завантаження
+        (на випадок, коли yt-dlp повернув помилку Preprocessing: Conversion failed!, але файл уже створено).
+        """
+        cand = self._resolve_final_file(
+            output_dir, pre_existing_files, detected_filepath, start_time
+        )
+        if not cand or not os.path.isfile(cand):
+            return None
+        cand_path = Path(cand)
+        if TEMP_FILE_REGEX.search(cand_path.name):
+            return None
+        try:
+            st = cand_path.stat()
+        except OSError:
+            return None
+        if st.st_size <= 0:
+            return None
+        if cand_path.name in pre_existing_files and st.st_mtime < start_time - 2.0:
+            return None
+
+        ffprobe_exe = find_ffprobe()
+        if ffprobe_exe and os.path.isfile(ffprobe_exe):
+            try:
+                probe = subprocess.run(
+                    [
+                        ffprobe_exe,
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "stream=codec_type",
+                        "-of",
+                        "default=nw=1:nk=1",
+                        str(cand_path),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                streams = [
+                    ln.strip().lower()
+                    for ln in (probe.stdout or "").splitlines()
+                    if ln.strip()
+                ]
+                if probe.returncode != 0 or not any(
+                    s in ("video", "audio") for s in streams
+                ):
+                    return None
+            except Exception:
+                pass
+        return str(cand_path)
+
     def _on_playlist_item_progress(self, current_idx: int, total_count: int) -> None:
         if self.cancel_requested or self.cancel_event.is_set():
             return
@@ -13494,7 +13717,12 @@ class YoinkDLApp(ctk.CTk):
             self._log(line)
 
     def _finish_download(
-        self, success: bool, message: str, already_exists: bool = False
+        self,
+        success: bool,
+        message: str,
+        already_exists: bool = False,
+        warning_detail: str = "",
+        error_badge: str = "",
     ) -> None:
         was_cancelled = self.cancel_requested or self.cancel_event.is_set()
         self.is_downloading = False
@@ -13510,7 +13738,7 @@ class YoinkDLApp(ctk.CTk):
         self._cleanup_session_junk(preserve_active_preview=True)
         self._debug_log(
             "DOWNLOAD",
-            f"Завершено (success={success}, cancelled={was_cancelled}, exists={already_exists})",
+            f"Завершено (success={success}, cancelled={was_cancelled}, exists={already_exists}, warning={bool(warning_detail)})",
         )
 
         if was_cancelled:
@@ -13528,19 +13756,27 @@ class YoinkDLApp(ctk.CTk):
         elif success:
             self.progress_bar.set(1.0)
             if self._playlist_total_count > 1:
-                self.stats_label.configure(
-                    text=f"{self._playlist_total_count}/{self._playlist_total_count} · 100%"
-                )
+                base_stats = f"{self._playlist_total_count}/{self._playlist_total_count} · 100%"
                 message = f"Плейлист ({self._playlist_total_count} медіа) завантажено успішно!"
             else:
-                self.stats_label.configure(text="100%")
+                base_stats = "100%"
             if self.auto_copy_var.get() and self.last_downloaded_file:
                 message = "Завершено! Файл автоматично скопійовано в буфер (Ctrl+V)."
-            self._set_status(message, COLORS["success"])
-            self._log(f"✓ {message}")
+            if warning_detail:
+                self.stats_label.configure(text=f"{base_stats} · {warning_detail}")
+                self._set_status(
+                    "Завантаження завершено успішно. Під час завантаження виникла незначна помилка (деталі в журналі).",
+                    COLORS["warning"],
+                )
+                self._log(f"~ {message}")
+            else:
+                self.stats_label.configure(text=base_stats)
+                self._set_status(message, COLORS["success"])
+                self._log(f"✓ {message}")
         else:
             self.progress_bar.set(0)
-            self.stats_label.configure(text="Помилка")
+            badge_txt = (error_badge or "").strip() or summarize_ytdlp_error_badge(message)
+            self.stats_label.configure(text=badge_txt)
             if message == CHROME_COOKIE_LOCK_HINT:
                 self._set_status(CHROME_COOKIE_LOCK_HINT, COLORS["warning"])
             else:
