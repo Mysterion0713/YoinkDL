@@ -38,6 +38,22 @@ HEAVY_EXTERNAL_BINS: frozenset[str] = frozenset(
     }
 )
 
+FFMPEG_SHARED_DLL_PREFIXES: tuple[str, ...] = (
+    "avcodec-",
+    "avdevice-",
+    "avfilter-",
+    "avformat-",
+    "avutil-",
+    "swresample-",
+    "swscale-",
+    "postproc-",
+)
+
+
+def _is_ffmpeg_shared_dll(filename: str) -> bool:
+    low = filename.lower()
+    return low.endswith(".dll") and low.startswith(FFMPEG_SHARED_DLL_PREFIXES)
+
 UPDATE_ALLOWED_TOP_ITEMS: frozenset[str] = frozenset(
     {
         "YoinkDL.exe",
@@ -102,7 +118,7 @@ def build_update_zip(dist_dir: Path = DIST_DIR, out_zip: Path = UPDATE_ZIP) -> t
             rel = item.relative_to(dist_dir)
             if _should_skip_common(rel):
                 continue
-            if rel.name.lower() in {b.lower() for b in HEAVY_EXTERNAL_BINS}:
+            if rel.name.lower() in {b.lower() for b in HEAVY_EXTERNAL_BINS} or _is_ffmpeg_shared_dll(rel.name):
                 continue
             top_part = rel.parts[0]
             if top_part not in UPDATE_ALLOWED_TOP_ITEMS:

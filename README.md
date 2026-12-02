@@ -23,7 +23,7 @@
 
 ---
 
-**YoinkDL (`ver. 10.1`)** — сучасний десктопний застосунок для **Windows 10 / 11** із GPU-прискореним темним інтерфейсом на базі **PyWebView (Edge WebView2)** (60–144 FPS), візуальним таймлайном обрізки у стилі Telegram, обробкою локальних медіафайлів із ПК, підтримкою фото-галерей, системним треєм та автономним плагіном (**Manifest V3 + Native Messaging**) для **Chrome**, **Opera / Opera GX**, **Edge** і **Brave**.
+**YoinkDL (`ver. 11.0`)** — сучасний десктопний застосунок для **Windows 10 / 11** із GPU-прискореним темним інтерфейсом на базі **PyWebView (Edge WebView2)** (60–144 FPS), візуальним таймлайном обрізки у стилі Telegram, обробкою локальних медіафайлів із ПК, підтримкою фото-галерей, системним треєм та автономним плагіном (**Manifest V3 + Native Messaging**) для **Chrome**, **Opera / Opera GX**, **Edge** і **Brave**.
 
 Працює на **100% локально** на комп'ютері користувача (без реклами, телеметрії чи сторонніх серверів) поверх відкритих інструментів **yt-dlp**, **gallery-dl**, **FFmpeg / FFplay / FFprobe** та **Deno**. Підтримує **YouTube**, **TikTok**, **Suno**, **Reddit** та понад **1000 інших сайтів**.
 
@@ -59,6 +59,7 @@
 
 > [!NOTE]
 > - Для першого запуску завантажуйте саме [**`YoinkDL_Portable.zip`**](https://github.com/Mysterion0713/YoinkDL/releases/latest/download/YoinkDL_Portable.zip) (а не `Source code` і не `YoinkDL_Update.zip` — останній програма скачує сама при автооновленні).
+> - **Порада:** розпаковуйте портативну папку `YoinkDL` у звичайну локальну директорію (наприклад, `C:\Apps\YoinkDL` або `D:\Apps\YoinkDL`), **не всередину OneDrive** — фонова хмарна синхронізація може тимчасово блокувати `.dll`/`.exe` під час автооновлення та кешування.
 > - При першому запуску на новому ПК Windows SmartScreen може показати попередження для непідписаного `.exe` — натисніть **«Докладніше» → «Виконати в будь-якому разі»**.
 
 1. Завантажте [**`YoinkDL_Portable.zip`**](https://github.com/Mysterion0713/YoinkDL/releases/latest/download/YoinkDL_Portable.zip) зі сторінки [**Releases**](https://github.com/Mysterion0713/YoinkDL/releases/latest) (повний автономний архів з усіма необхідними утилітами).
@@ -86,10 +87,15 @@
 
 ```text
 YoinkDL/
-├── yoinkdl.py                 # Легка PyWebView-оболонка (Edge WebView2, трей, IPC, нативний Drag & Drop)
-├── yoinkdl_core.py            # Чистий headless-движок Python (yt-dlp, FFmpeg/FFplay, gallery-dl, Suno, автооновлення)
+├── yoinkdl.py                 # Легка PyWebView-оболонка (Edge WebView2, трей, IPC, Drag & Drop, ASCII/MotW-бутстрап)
+├── yoinkdl_core.py            # Фасад-оркестратор YoinkEngine (стан, черги, потоки, події; 0 GUI-імпортів)
+├── yoinkdl_shared.py          # Спільне stdlib-ядро для GUI та host (бінарники, cookies, Suno, gallery-dl, config/history, Telegram)
+├── yoinkdl_media.py           # Медіа-пайплайн (yt-dlp 4K-сортування, FFmpeg/GPU/≤10 МБ, локальні файли, storyboards)
+├── yoinkdl_win32.py           # Нативний Win32-трей, локальний 127.0.0.1 IPC, реєстрація HKCU Native Host
+├── yoinkdl_updater.py         # Автооновлення з GitHub Releases (SHA-256, тихий .bat, оновлення yt-dlp + gallery-dl)
+├── yoinkdl_host.py            # Автономний Native Messaging Host (stdlib-only + yoinkdl_shared, холодний старт < 0.1 с)
 ├── ui/                        # GPU-прискорений інтерфейс (index.html, style.css, app.js, TelegramFilmstripTimeline)
-├── yoinkdl_host.py            # Автономний Native Messaging Host (stdlib-only, холодний старт < 0.1 с)
+├── tests/                     # Автоматизований набір unittest-тестів (shared, media, updater, architecture)
 ├── browser_extension/         # Розширення Manifest V3 для Chrome / Opera / Opera GX / Edge
 │   ├── manifest.json
 │   ├── background.js          # Фоновий Service Worker завантажень та бейджа прогресу
@@ -97,7 +103,7 @@ YoinkDL/
 │   ├── popup.html / css / js  # Інтерфейс спливаючого вікна плагіна
 │   └── icons/
 ├── YoinkDL.spec               # Конфігурація збірки PyInstaller (YoinkDL.exe + yoinkdl_host.exe)
-├── pack_releases.py           # Пакувальник YoinkDL_Portable.zip та легкого YoinkDL_Update.zip
+├── pack_releases.py           # Пакувальник YoinkDL_Portable.zip (FFmpeg shared) та легкого YoinkDL_Update.zip
 ├── build_exe.bat              # Повний цикл локальної збірки та створення обох ZIP-архівів
 ├── YoinkDL.bat                # Запуск із вихідного коду Python
 ├── requirements.txt           # Залежності Python (pywebview, pillow)

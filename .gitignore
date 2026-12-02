@@ -38,12 +38,14 @@ env/
 .ruff_cache/
 .mypy_cache/
 
-# Temporary / scratch / local test files
+# Temporary / scratch / local test files (persistent tests/ suite is tracked)
 scratch/
 tmp/
 temp/
-test_*.py
-*_test.py
+/test_*.py
+/*_test.py
+!tests/
+!tests/test_*.py
 
 # OS / IDE metadata
 Thumbs.db

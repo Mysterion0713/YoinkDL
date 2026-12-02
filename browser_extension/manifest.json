@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "YoinkDL — Завантажувач відео та аудіо",
   "short_name": "YoinkDL",
-  "version": "10.1.0",
+  "version": "11.0.0",
   "description": "Фонове завантаження відео (MP4), аудіо (MP3 / M4A) та фото-галерей, авторозпізнавання стрічки TikTok, відправка в Telegram і обрізка в YoinkDL.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8ExtUq29nSzqiRk3+1D6Inn813/Aepsz4He4TmRhI6w+uPfpSDJUW69AzTr4a8O5yV/QwFBKrbVvQSNSVb8zudvC0iiPdasaAu+14pvo14gUv93/JzUw9K1K61uWrMvAZXV34MK9Z+IIx4EviieNYiCADDEVYD6dvCL2IRCk0eiJdAg9xHJZZy032UgmUt+ItF5MbHsC1+vkvp9DbuPwqcBvGvXUKJ+HZgw7ZW4hmDB73Ks4nuz0DACxKQXKJNLpSo5OAC1eFMmizaU8UMnp/xIrOeAO9pjwVA0JNyEaqKfeYALRMvYX69Mv9143MXHP1zy2/LpHF45mRN8vzUM6TQIDAQAB",
   "permissions": [

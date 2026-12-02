@@ -4,6 +4,10 @@ from PyInstaller.utils.hooks import collect_all
 datas_gui = [('icon.ico', '.'), ('icon.png', '.'), ('ui', 'ui')]
 binaries_gui = []
 hiddenimports_gui = [
+    'yoinkdl_shared',
+    'yoinkdl_win32',
+    'yoinkdl_media',
+    'yoinkdl_updater',
     'yoinkdl_core',
     'PIL.Image',
     'PIL.ImageDraw',
@@ -77,7 +81,7 @@ a_host = Analysis(
     pathex=[],
     binaries=[],
     datas=[],
-    hiddenimports=[],
+    hiddenimports=['yoinkdl_shared'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

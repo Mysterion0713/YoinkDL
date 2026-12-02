@@ -18,7 +18,7 @@ if not %errorlevel%==0 (
 set "STAGE_DIST=%~dp0build\_stage_dist"
 if exist "%STAGE_DIST%" rmdir /S /Q "%STAGE_DIST%" 2>nul
 
-echo Building YoinkDL v10.1 (Edge WebView2 + yoinkdl_host.exe) into staging folder...
+echo Building YoinkDL v11.0 (Edge WebView2 + modular core + yoinkdl_host.exe) into staging folder...
 "%PY%" -m PyInstaller --noconfirm --clean --distpath "%STAGE_DIST%" YoinkDL.spec
 set "BUILD_ERR=%errorlevel%"
 if not %BUILD_ERR%==0 (
@@ -30,7 +30,7 @@ if not %BUILD_ERR%==0 (
 
 if not exist "%~dp0dist\YoinkDL" mkdir "%~dp0dist\YoinkDL"
 
-echo Updating dist\YoinkDL\ without touching external binaries or user config...
+echo Updating dist\YoinkDL\ without touching external binaries, FFmpeg shared DLLs (av*.dll/sw*.dll/postproc*.dll), or user config...
 copy /Y "%STAGE_DIST%\YoinkDL\YoinkDL.exe" "%~dp0dist\YoinkDL\YoinkDL.exe" >nul
 if errorlevel 1 (
     echo ERROR: Could not overwrite dist\YoinkDL\YoinkDL.exe - close YoinkDL first.

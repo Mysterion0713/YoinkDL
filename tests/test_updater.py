@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import hashlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import yoinkdl_shared as shared
+import yoinkdl_updater as updater
+
+
+class TestUpdaterLogic(unittest.TestCase):
+    def test_sha256_extract_and_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "YoinkDL_Update.zip"
+            payload = b"PK\x03\x04yoinkdl-v11-test-payload"
+            f.write_bytes(payload)
+            good = hashlib.sha256(payload).hexdigest()
+            bad = ("0" if good[0] != "0" else "1") + good[1:]
+
+            self.assertEqual(updater.extract_sha256_digest(f"sha256:{good.upper()}"), good)
+            self.assertEqual(updater.extract_sha256_digest("invalid"), "")
+            self.assertTrue(updater.verify_file_sha256(f, f"sha256:{good}"))
+            self.assertFalse(updater.verify_file_sha256(f, f"sha256:{bad}"))
+            self.assertTrue(updater.verify_file_sha256(f, ""))
+
+            parsed = updater.parse_github_release_payload(
+                {
+                    "tag_name": "v11.1",
+                    "name": "YoinkDL v11.1",
+                    "body": "Release notes",
+                    "html_url": "https://github.com/Mysterion0713/YoinkDL/releases/tag/v11.1",
+                    "assets": [
+                        {
+                            "name": "YoinkDL_Update.zip",
+                            "browser_download_url": "https://github.com/Mysterion0713/YoinkDL/releases/download/v11.1/YoinkDL_Update.zip",
+                            "size": len(payload),
+                            "digest": f"sha256:{good}",
+                        }
+                    ],
+                },
+                current_version="11.0",
+            )
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertEqual(parsed.asset_sha256, good)
+            self.assertTrue(parsed.is_newer)
+
+    def test_bat_script_special_chars_and_ffmpeg_dll_protection(self) -> None:
+        protected_files = list(sorted(shared.UPDATE_PRESERVE_FILES)) + [
+            "avcodec-62.dll",
+            "avformat-62.dll",
+            "avutil-60.dll",
+            "swresample-6.dll",
+            "swscale-9.dll",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            special_root = Path(td) / "Yoink_100%_!Test!"
+            app_dir = special_root / "app"
+            stage_dir = special_root / "stage"
+            payload_root = stage_dir / "YoinkDL"
+            zip_path = special_root / "upd_100%.zip"
+            bat_path = special_root / "apply_update.bat"
+
+            (app_dir / "_internal/customtkinter").mkdir(parents=True)
+            (app_dir / "_internal/old_tkinter_junk.txt").write_text("junk", encoding="utf-8")
+            (app_dir / "browser_extension").mkdir(parents=True)
+            (app_dir / "browser_extension/obsolete.js").write_text("// old", encoding="utf-8")
+            (app_dir / "YoinkDL.exe").write_bytes(b"OLD_EXE")
+
+            orig_bytes: dict[str, bytes] = {}
+            for idx, fname in enumerate(protected_files):
+                data = f"PROTECTED-{idx}-{fname}".encode("utf-8")
+                (app_dir / fname).write_bytes(data)
+                orig_bytes[fname] = data
+
+            (payload_root / "_internal/ui").mkdir(parents=True)
+            (payload_root / "_internal/ui/index.html").write_text("<h1>11.0</h1>", encoding="utf-8")
+            (payload_root / "browser_extension").mkdir(parents=True)
+            (payload_root / "browser_extension/manifest.json").write_text('{"version":"11.0.0"}', encoding="utf-8")
+            (payload_root / "YoinkDL.exe").write_bytes(b"NEW_EXE_11_0")
+            zip_path.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+            script = updater.build_apply_update_bat_script(
+                old_pid=0,
+                stage_dir=stage_dir,
+                payload_root=payload_root,
+                target_app_dir=app_dir,
+                zip_path=zip_path,
+                relaunch=False,
+                kill_host=False,
+            )
+            self.assertIn("DisableDelayedExpansion", script)
+            self.assertIn("100%%", script)
+            for pat in ("av*.dll", "sw*.dll", "postproc*.dll"):
+                self.assertIn(pat, script)
+
+            if sys.platform == "win32":
+                bat_path.write_bytes(script.encode("utf-8"))
+                subprocess.run(["cmd.exe", "/c", str(bat_path)], check=False, timeout=20, capture_output=True)
+
+                self.assertFalse((app_dir / "_internal/old_tkinter_junk.txt").exists())
+                self.assertFalse((app_dir / "browser_extension/obsolete.js").exists())
+                self.assertEqual((app_dir / "YoinkDL.exe").read_bytes(), b"NEW_EXE_11_0")
+                self.assertTrue((app_dir / "_internal/ui/index.html").is_file())
+                for fname, expected in orig_bytes.items():
+                    self.assertEqual((app_dir / fname).read_bytes(), expected, f"Altered: {fname}")
+
+
+if __name__ == "__main__":
+    unittest.main()
