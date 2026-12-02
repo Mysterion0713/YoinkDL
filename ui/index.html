@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YoinkDL</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Translucent Drag & Drop Overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-overlay-card">
+      <div class="drop-overlay-icon">
+        <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+          <polyline points="7 10 12 15 17 10"/>
+          <line x1="12" y1="15" x2="12" y2="3"/>
+        </svg>
+      </div>
+      <div class="drop-overlay-title">Відпустіть, щоб додати в YoinkDL</div>
+      <div class="drop-overlay-sub">Підтримуються посилання (YouTube, TikTok, Suno, галереї) та локальні відео/аудіо файли</div>
+    </div>
+  </div>
+
+  <!-- Smart Viewport-Constrained Tooltip -->
+  <div id="globalTooltip" class="global-tooltip hidden" role="tooltip"></div>
+
+  <!-- Main Scroll Container -->
+  <div class="app-scroll">
+    <main class="app-shell">
+
+      <!-- HEADER -->
+      <header class="app-header">
+        <div class="brand-group">
+          <img src="icon.png" alt="YoinkDL" class="brand-logo" draggable="false">
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <h1 class="brand-title">YoinkDL</h1>
+              <span id="versionBadge" class="version-badge">ver. 10.0</span>
+              <button id="aboutBtn" class="icon-circle-btn" title="Про YoinkDL" aria-label="Про YoinkDL">i</button>
+              <button id="updateBadgeBtn" class="update-badge-btn hidden" title="Доступне оновлення">
+                <span>⬆</span>
+                <span id="updateBadgeText">v10.1</span>
+              </button>
+            </div>
+            <div class="brand-subtitle">YouTube · TikTok · Suno · Галереї · Локальне медіа</div>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <button id="pluginBtn" class="btn btn-ghost btn-sm" title="Плагін для браузера (Chrome / Opera / Edge)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/>
+            </svg>
+            <span>Плагін</span>
+          </button>
+          <button id="trayBtn" class="btn btn-ghost btn-sm" title="Згорнути в системний трей Windows">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+            <span>В трей</span>
+          </button>
+          <button id="resetBtn" class="btn btn-ghost btn-sm" title="Скинути поточне посилання, прев'ю та тимчасові файли">
+            <span>🧹</span>
+            <span>Скинути</span>
+          </button>
+          <button id="historyBtn" class="btn btn-ghost btn-sm" title="Історія завантажень">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"/>
+              <polyline points="12 6 12 12 16 14"/>
+            </svg>
+            <span>Історія</span>
+          </button>
+          <span id="ffmpegBadge" class="status-pill pill-muted" title="Статус FFmpeg">FFmpeg …</span>
+          <button id="updateYtdlpBtn" class="btn btn-secondary btn-sm" title="Оновити рушій yt-dlp">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/>
+              <path d="M21 3v5h-5"/>
+            </svg>
+            <span>Оновити yt-dlp</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- MISSING FFMPEG BANNER -->
+      <section id="ffmpegBanner" class="alert-banner hidden">
+        <div class="alert-banner-text">
+          <strong>FFmpeg не знайдено!</strong>
+          <span>Для зклеювання HD-відео, обрізки та конвертації в MP3/GIF потрібен FFmpeg.</span>
+          <code id="wingetCmdText">winget install Gyan.FFmpeg</code>
+        </div>
+        <div class="alert-banner-actions">
+          <button id="copyWingetBtn" class="btn btn-secondary btn-sm">📋 Скопіювати команду</button>
+          <button id="recheckFfmpegBtn" class="btn btn-primary btn-sm">↻ Перевірити ще раз</button>
+        </div>
+      </section>
+
+      <!-- SOURCE INPUT CARD -->
+      <section class="card source-card">
+        <div class="card-row-header">
+          <label for="urlInput" class="field-label">Посилання або локальний медіафайл</label>
+          <span class="subtle-hint">Вставте URL або перетягніть файл у вікно</span>
+        </div>
+        <div class="input-action-row">
+          <div class="input-wrap flex-1">
+            <input
+              id="urlInput"
+              type="text"
+              class="text-input"
+              placeholder="https://youtube.com/... · https://tiktok.com/... · https://suno.com/... · або шлях до файлу"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <button id="clearUrlBtn" type="button" class="input-clear-btn hidden" title="Очистити поле" aria-label="Очистити поле">✕</button>
+          </div>
+          <button id="pasteBtn" class="btn btn-secondary" title="Вставити посилання з буфера обміну">
+            <span>📋</span>
+            <span>Вставити</span>
+          </button>
+          <button id="pickFileBtn" class="btn btn-secondary" title="Обрати локальний відео або аудіо файл із ПК">
+            <span>📂</span>
+            <span>Файл</span>
+          </button>
+          <button id="inspectBtn" class="btn btn-primary" title="Перевірити медіа та завантажити прев'ю">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"/>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+            <span id="inspectBtnLabel">Перевірити</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- PREVIEW CARD -->
+      <section id="previewCard" class="card preview-card hidden">
+        <div id="previewLoading" class="preview-loading hidden">
+          <div class="spinner"></div>
+          <span id="previewLoadingText">Отримання інформації про медіа...</span>
+        </div>
+
+        <div id="previewContent" class="preview-content hidden">
+          <div class="preview-thumb-wrap">
+            <img id="previewThumb" class="preview-thumb" alt="Прев'ю" draggable="false">
+            <div id="previewThumbFallback" class="preview-thumb-fallback hidden">🎬</div>
+          </div>
+          <div class="preview-meta">
+            <div class="preview-title-row">
+              <h2 id="previewTitle" class="preview-title">—</h2>
+              <span id="previewKindBadge" class="kind-badge hidden"></span>
+            </div>
+            <div id="previewUploader" class="preview-uploader">—</div>
+            <div class="preview-chips">
+              <span id="previewDuration" class="meta-chip">⏱ —</span>
+              <span id="previewSize" class="meta-chip">💾 —</span>
+              <button id="saveCoverBtn" class="btn btn-ghost btn-xs hidden" title="Зберегти обкладинку у папку завантажень">
+                <span>🖼</span>
+                <span>Обкладинка</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="previewError" class="preview-error hidden">
+          <span class="preview-error-icon">⚠</span>
+          <span id="previewErrorText"></span>
+        </div>
+      </section>
+
+      <!-- FORMAT & OPTIONS CARD -->
+      <section class="card options-card">
+        <div class="options-top-row">
+          <div class="segmented-control" id="modeSegment" role="tablist" aria-label="Режим завантаження">
+            <button type="button" class="seg-btn active" data-mode="🎬 Відео (MP4 · H.264)">🎬 Відео (MP4 · H.264)</button>
+            <button type="button" class="seg-btn" data-mode="🎵 Аудіо">🎵 Аудіо</button>
+          </div>
+
+          <div class="quality-group">
+            <label for="qualitySelect" class="inline-label">Якість:</label>
+            <select id="qualitySelect" class="select-input"></select>
+            <select id="audioQualitySelect" class="select-input hidden"></select>
+          </div>
+        </div>
+
+        <div class="options-checks-row">
+          <div class="check-with-help">
+            <label class="check-item">
+              <input type="checkbox" id="overwriteCheck">
+              <span class="check-box"></span>
+              <span>Перезаписувати існуючі</span>
+            </label>
+            <button type="button" class="help-dot" data-tip="Перезаписує файл, якщо в папці збереження вже є файл із такою самою назвою (інакше створюється новий або пропускається).">?</button>
+          </div>
+          <div class="check-with-help" id="playlistCheckWrap">
+            <label class="check-item">
+              <input type="checkbox" id="playlistCheck">
+              <span class="check-box"></span>
+              <span>Весь плейлист</span>
+            </label>
+            <button type="button" class="help-dot" data-tip="Завантажує всі елементи плейлиста або фото-галереї без обмеження (інакше завантажується лише поточне відео чи до 50 фото).">?</button>
+          </div>
+          <div class="check-with-help">
+            <label class="check-item">
+              <input type="checkbox" id="clipCheck">
+              <span class="check-box"></span>
+              <span>Завантажити фрагмент</span>
+            </label>
+            <button type="button" class="help-dot" data-tip="Відкриває візуальний таймлайн для точної обрізки відео чи аудіо, створення GIF або стиснення кліпу до 10 МБ.">?</button>
+          </div>
+          <div class="check-with-help" id="muteCheckWrap">
+            <label class="check-item">
+              <input type="checkbox" id="muteCheck">
+              <span class="check-box"></span>
+              <span>🔇 Без звуку</span>
+            </label>
+            <button type="button" class="help-dot" data-tip="Зберігає відео без звукової доріжки (зручно для коротких кліпів, шпалер або меншого розміру файлу).">?</button>
+          </div>
+
+          <button id="advancedToggleBtn" type="button" class="btn btn-ghost btn-sm advanced-toggle-btn">
+            <span id="advancedToggleLabel">Додатково ▾</span>
+          </button>
+        </div>
+
+        <!-- EXPANDABLE ADVANCED PANEL -->
+        <div id="advancedPanel" class="advanced-panel collapsed">
+          <div class="advanced-inner">
+            <div class="switches-grid">
+              <div class="switch-row">
+                <label class="switch-label">
+                  <input type="checkbox" id="soundFinishSwitch">
+                  <span class="switch-track"></span>
+                  <span>Звук після завершення</span>
+                </label>
+                <button type="button" class="help-dot" data-tip="Відтворює короткий звуковий сигнал Windows після завершення завантаження або обробки.">?</button>
+              </div>
+
+              <div class="switch-row">
+                <label class="switch-label">
+                  <input type="checkbox" id="autoCopySwitch">
+                  <span class="switch-track"></span>
+                  <span>Автокопіювання в буфер</span>
+                </label>
+                <button type="button" class="help-dot" data-tip="Автоматично копіює готовий файл у буфер обміну Windows (Ctrl+V у Telegram, Discord чи Провіднику).">?</button>
+              </div>
+
+              <div class="switch-row">
+                <label class="switch-label">
+                  <input type="checkbox" id="cleanNamesSwitch">
+                  <span class="switch-track"></span>
+                  <span>Очищати назви файлів</span>
+                </label>
+                <button type="button" class="help-dot" data-tip="Прибирає зайві хештеги, емодзі та спецсимволи з назви файлу для охайного збереження.">?</button>
+              </div>
+
+              <div class="switch-row">
+                <label class="switch-label">
+                  <input type="checkbox" id="sponsorblockSwitch">
+                  <span class="switch-track"></span>
+                  <span>SponsorBlock</span>
+                </label>
+                <button type="button" class="help-dot" data-tip="Автоматично вирізає рекламні інтеграції на YouTube за базою SponsorBlock.">?</button>
+              </div>
+
+              <div class="switch-row">
+                <label class="switch-label">
+                  <input type="checkbox" id="gpuAccelSwitch">
+                  <span class="switch-track"></span>
+                  <span>GPU-прискорення</span>
+                </label>
+                <span id="gpuEncoderBadge" class="mini-pill hidden">NVENC</span>
+                <button type="button" class="help-dot" data-tip="Використовує апаратне кодування відеокарти (NVENC / AMF / QSV) для швидкого перекодування кліпів та локальних файлів.">?</button>
+              </div>
+
+              <div class="switch-row">
+                <label class="switch-label">
+                  <input type="checkbox" id="fastCutSwitch">
+                  <span class="switch-track"></span>
+                  <span>Швидка обрізка (keyframe)</span>
+                </label>
+                <button type="button" class="help-dot" data-tip="Миттєва обрізка без перекодування по ключових кадрах. Можлива похибка 1–3 с на краях; вимкніть для покадрової точності.">?</button>
+              </div>
+            </div>
+
+            <div class="advanced-controls-grid">
+              <div class="adv-field">
+                <div class="adv-field-head">
+                  <label for="cookiesSelect">Cookies браузера</label>
+                  <button type="button" class="help-dot" data-tip="Використовує сесію Chrome, Opera / Opera GX або Firefox для закритих відео, вікових обмежень та вищої стабільності.">?</button>
+                </div>
+                <div class="cookies-row">
+                  <select id="cookiesSelect" class="select-input flex-1"></select>
+                  <button id="pickCookiesBtn" type="button" class="btn btn-secondary btn-sm">cookies.txt</button>
+                  <button id="clearCookiesFileBtn" type="button" class="btn btn-ghost btn-sm hidden" title="Прибрати cookies.txt">✕</button>
+                </div>
+                <div id="cookiesFileLabel" class="cookies-file-note hidden"></div>
+              </div>
+
+              <div class="adv-field">
+                <div class="adv-field-head">
+                  <label for="templateSelect">Шаблон назви</label>
+                  <button type="button" class="help-dot" data-tip="Формат імені збереженого файлу (Назва, Автор — Назва або Дата — Назва).">?</button>
+                </div>
+                <select id="templateSelect" class="select-input"></select>
+              </div>
+
+              <div class="adv-field">
+                <div class="adv-field-head">
+                  <label for="speedSelect">Ліміт швидкості</label>
+                  <button type="button" class="help-dot" data-tip="Обмежує швидкість завантаження, щоб не навантажувати інтернет-канал під час ігор чи дзвінків.">?</button>
+                </div>
+                <select id="speedSelect" class="select-input"></select>
+              </div>
+
+              <div class="adv-field">
+                <div class="adv-field-head">
+                  <label for="parallelSelect">Паралельно</label>
+                  <button type="button" class="help-dot" data-tip="Кількість одночасних завантажень із черги (від 1 до 3 потоків).">?</button>
+                </div>
+                <select id="parallelSelect" class="select-input"></select>
+              </div>
+            </div>
+
+            <div class="advanced-footer">
+              <div class="switch-row">
+                <label class="switch-label">
+                  <input type="checkbox" id="closeToTraySwitch">
+                  <span class="switch-track"></span>
+                  <span>Згортати в трей при закритті вікна (✕)</span>
+                </label>
+                <button type="button" class="help-dot" data-tip="Натискання хрестика вікна ховає YoinkDL у системний трей замість повного завершення роботи.">?</button>
+              </div>
+              <button id="resetSettingsBtn" type="button" class="btn btn-ghost btn-sm text-warning">↺ Скинути налаштування</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- INTERACTIVE CLIP / FILMSTRIP SECTION -->
+        <div id="clipSection" class="clip-section hidden">
+          <div class="clip-header-row">
+            <div class="clip-title-group">
+              <span class="clip-title">✂ Редактор фрагмента</span>
+              <span id="clipDurationBadge" class="meta-chip chip-accent">Тривалість: —</span>
+              <span id="clipSizeBadge" class="meta-chip hidden">~0.0 МБ</span>
+            </div>
+            <div class="clip-header-controls">
+              <button id="cutModeToggleBtn" type="button" class="cut-mode-pill" title="Натисніть, щоб перемкнути між покадровою та швидкою обрізкою">
+                🎯 Точна (до кадру)
+              </button>
+              <div class="segmented-control segmented-sm" id="clipOutputSegment">
+                <button type="button" class="seg-btn active" data-clip-out="MP4">MP4</button>
+                <button type="button" class="seg-btn" data-clip-out="GIF">GIF</button>
+                <button type="button" class="seg-btn" data-clip-out="Стиснути ≤ 10 МБ">≤ 10 МБ</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="clip-workspace">
+            <div class="clip-timeline-col">
+              <!-- 60-144 FPS Interactive Telegram-style Filmstrip Timeline -->
+              <div id="filmstripTimeline" class="filmstrip-timeline" tabindex="0" aria-label="Таймлайн обрізки">
+                <div class="timeline-ruler" id="timelineRuler"></div>
+                <div class="timeline-track" id="timelineTrack">
+                  <div class="timeline-tiles" id="timelineTiles">
+                    <div class="timeline-tiles-placeholder">Оберіть відео або аудіо для кіноплівки</div>
+                  </div>
+                  <div class="timeline-dim timeline-dim-left" id="timelineDimLeft"></div>
+                  <div class="timeline-dim timeline-dim-right" id="timelineDimRight"></div>
+                  <div class="timeline-selection" id="timelineSelection">
+                    <div class="timeline-handle handle-left" id="handleLeft" title="Початок фрагмента">
+                      <span class="handle-grip"></span>
+                    </div>
+                    <div class="timeline-handle handle-right" id="handleRight" title="Кінець фрагмента">
+                      <span class="handle-grip"></span>
+                    </div>
+                  </div>
+                  <div class="timeline-playhead" id="timelinePlayhead" title="Активний кадр (потягніть для перегляду)">
+                    <div class="playhead-cap"></div>
+                    <div class="playhead-line"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Timecodes + Preview + Quality Slider -->
+              <div class="clip-controls-row">
+                <div class="timecode-inputs">
+                  <div class="tc-group">
+                    <label for="clipStartInput">Початок</label>
+                    <input id="clipStartInput" type="text" class="text-input tc-input" value="00:00:00.0" placeholder="00:00:00.0" spellcheck="false">
+                  </div>
+                  <span class="tc-sep">—</span>
+                  <div class="tc-group">
+                    <label for="clipEndInput">Кінець</label>
+                    <input id="clipEndInput" type="text" class="text-input tc-input" value="00:00:10.0" placeholder="00:00:10.0" spellcheck="false">
+                  </div>
+                  <button id="previewClipBtn" type="button" class="btn btn-secondary btn-sm" title="Переглянути обраний фрагмент через FFplay">
+                    <span id="previewClipBtnIcon">▶</span>
+                    <span id="previewClipBtnLabel">Перегляд</span>
+                  </button>
+                </div>
+
+                <div id="clipQualitySliderWrap" class="clip-quality-slider-wrap">
+                  <div class="slider-labels">
+                    <span>Якість кліпу:</span>
+                    <strong id="clipQualityLabel">Оригінал</strong>
+                  </div>
+                  <input id="clipQualitySlider" type="range" min="0" max="4" step="1" value="4" class="range-slider">
+                  <div class="slider-ticks">
+                    <span>360p</span>
+                    <span>480p</span>
+                    <span>720p</span>
+                    <span>1080p</span>
+                    <span>Ориг.</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 160x90 Active Frame Preview -->
+            <div class="active-frame-box">
+              <div class="active-frame-screen">
+                <img id="activeFrameImg" class="active-frame-img hidden" alt="Активний кадр" draggable="false">
+                <div id="activeFrameEmpty" class="active-frame-empty">Кадр 160×90</div>
+              </div>
+              <div id="activeFrameCaption" class="active-frame-caption">Активний кадр</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- OUTPUT DIR, ACTIONS & PROGRESS CARD -->
+      <section class="card actions-card">
+        <div class="output-row">
+          <label for="outputDirInput" class="inline-label">Папка:</label>
+          <input id="outputDirInput" type="text" class="text-input output-dir-input flex-1" spellcheck="false">
+          <button id="pickDirBtn" type="button" class="btn btn-secondary btn-out">Обрати...</button>
+          <button id="openDirBtn" type="button" class="btn btn-secondary btn-out" title="Відкрити папку завантажень">Відкрити</button>
+          <div class="divider-v"></div>
+          <button id="revealFileBtn" type="button" class="btn btn-secondary btn-out" disabled title="Показати останній файл у Провіднику">Показати файл</button>
+          <button id="copyFileBtn" type="button" class="btn btn-secondary btn-out" disabled title="Скопіювати останній файл у буфер обміну">📋 Копіювати</button>
+          <button id="telegramBtn" type="button" class="btn btn-telegram btn-out" disabled title="Скопіювати файл і відкрити Telegram (Ctrl+V)">
+            <svg class="tg-icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M21.94 4.66a1.25 1.25 0 0 0-1.45-.23L2.68 11.4a1.25 1.25 0 0 0 .08 2.34l4.53 1.48 1.72 5.26a1.1 1.1 0 0 0 1.82.45l2.63-2.54 4.46 3.29a1.25 1.25 0 0 0 1.96-.76l2.63-14.95a1.25 1.25 0 0 0-.57-1.31ZM9.45 14.92l8.93-6.64-6.98 8.03-.42 2.86-1.26-3.84-.27-.41Z"/>
+            </svg>
+            <span>В Telegram</span>
+          </button>
+        </div>
+
+        <div class="primary-actions-row">
+          <button id="downloadBtn" type="button" class="btn btn-primary btn-lg flex-1">
+            <span id="downloadBtnIcon">⬇</span>
+            <span id="downloadBtnLabel">Завантажити</span>
+          </button>
+          <button id="addToQueueBtn" type="button" class="btn btn-secondary btn-lg" title="Додати поточне завдання в чергу">
+            <span>+ В чергу</span>
+          </button>
+        </div>
+
+        <!-- PROGRESS BAR + STATUS -->
+        <div class="progress-block">
+          <div class="progress-track">
+            <div id="progressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div class="status-row">
+            <span id="statusText" class="status-text tone-text">Готово до роботи.</span>
+            <div class="status-right">
+              <span id="playlistCounter" class="meta-chip hidden"></span>
+              <span id="progressStats" class="progress-stats"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- COLLAPSIBLE BOTTOM PANEL: LOG & QUEUE -->
+      <section id="bottomPanel" class="card bottom-panel collapsed">
+        <div class="bottom-panel-header">
+          <div class="panel-tabs">
+            <button id="tabLogBtn" type="button" class="panel-tab active">📋 Журнал</button>
+            <button id="tabQueueBtn" type="button" class="panel-tab">📥 Черга (<span id="queueCountBadge">0</span>)</button>
+          </div>
+          <div class="panel-header-actions">
+            <button id="clearLogBtn" type="button" class="btn btn-ghost btn-xs">Очистити журнал</button>
+            <button id="startQueueBtn" type="button" class="btn btn-primary btn-xs hidden">▶ Запустити чергу</button>
+            <button id="clearQueueBtn" type="button" class="btn btn-ghost btn-xs hidden">Очистити чергу</button>
+            <button id="toggleBottomBtn" type="button" class="btn btn-ghost btn-xs panel-collapse-btn">
+              <span id="toggleBottomText">Розгорнути ▾</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="bottomPanelBody" class="bottom-panel-body">
+          <div id="logPane" class="log-pane"></div>
+          <div id="queuePane" class="queue-pane hidden">
+            <div id="queueEmpty" class="empty-state">Черга порожня. Додайте кілька посилань кнопкою «+ В чергу».</div>
+            <div id="queueList" class="queue-list"></div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- MODAL 1: ABOUT (i) -->
+  <div id="aboutModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="aboutModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <img src="icon.png" alt="YoinkDL" class="modal-logo" draggable="false">
+          <div>
+            <h3 id="aboutModalTitle" class="modal-title">YoinkDL</h3>
+            <div id="aboutVersionLine" class="modal-subtitle">Версія 10.0 · Edge WebView2</div>
+          </div>
+        </div>
+        <button type="button" class="modal-close-btn" data-close-modal="aboutModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          Швидкий портативний завантажувач відео, музики, фото-галерей та локальний відеоредактор для Windows.
+          Працює на чистому Python-рушії + GPU-прискореному інтерфейсі WebView2.
+        </p>
+        <div class="about-tech-list">
+          <span class="meta-chip">Python 3.12</span>
+          <span class="meta-chip">PyWebView (Edge WebView2)</span>
+          <span class="meta-chip">yt-dlp · deno</span>
+          <span class="meta-chip">FFmpeg / FFplay</span>
+          <span class="meta-chip">gallery-dl</span>
+        </div>
+        <div class="about-notice-box">
+          Програма є некомерційною та створена для особистого використання. Працює повністю локально без телеметрії, реклами чи сторонніх серверів.
+        </div>
+        <div id="aboutUpdateStatus" class="update-check-box hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="aboutCheckUpdateBtn" type="button" class="btn btn-secondary">↻ Перевірити оновлення</button>
+        <button id="aboutGithubBtn" type="button" class="btn btn-ghost">GitHub ↗</button>
+        <button type="button" class="btn btn-primary" data-close-modal="aboutModal">Закрити</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: BROWSER PLUGIN -->
+  <div id="pluginModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pluginModalTitle">
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <h3 id="pluginModalTitle" class="modal-title">🧩 Плагін для браузера (Chrome / Opera / Edge)</h3>
+        <button type="button" class="modal-close-btn" data-close-modal="pluginModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="nativeHostStatusBox" class="status-card-box">
+          <div id="nativeHostStatusTitle" class="status-card-title">Перевірка статусу Native Host...</div>
+          <div id="nativeHostStatusDetail" class="status-card-detail"></div>
+        </div>
+
+        <div class="modal-steps">
+          <div class="step-item"><span class="step-num">1</span><span class="step-text">Натисніть <strong>«Зареєструвати Native Host»</strong> — це пропише міст у реєстрі поточного користувача (HKCU, без прав адміна).</span></div>
+          <div class="step-item"><span class="step-num">2</span><span class="step-text">Відкрийте сторінку розширень браузера, увімкніть <strong>«Режим розробника»</strong> і натисніть <strong>«Завантажити розпаковане»</strong>.</span></div>
+          <div class="step-item"><span class="step-num">3</span><span class="step-text">Оберіть папку <code>browser_extension</code> поруч із <code>YoinkDL.exe</code>.</span></div>
+        </div>
+
+        <div class="plugin-quick-row">
+          <button id="copyChromeExtBtn" type="button" class="btn btn-secondary btn-sm">📋 chrome://extensions</button>
+          <button id="copyOperaExtBtn" type="button" class="btn btn-secondary btn-sm">📋 opera://extensions</button>
+          <button id="openExtDirBtn" type="button" class="btn btn-secondary btn-sm">📂 Відкрити browser_extension</button>
+        </div>
+
+        <div class="adv-field" style="margin-top: 12px;">
+          <label for="extraExtIdInput">Додатковий ID розширення (необов'язково, якщо браузер змінив ID):</label>
+          <input id="extraExtIdInput" type="text" class="text-input" placeholder="32 символи a-p (наприклад, abcdef...)" spellcheck="false">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="registerNativeHostBtn" type="button" class="btn btn-primary">Зареєструвати Native Host</button>
+        <button type="button" class="btn btn-ghost" data-close-modal="pluginModal">Закрити</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: HISTORY -->
+  <div id="historyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="historyModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="historyModalTitle" class="modal-title">🕒 Історія завантажень</h3>
+        <button type="button" class="modal-close-btn" data-close-modal="historyModal">✕</button>
+      </div>
+      <div class="modal-body modal-scroll-body">
+        <div id="historyEmpty" class="empty-state">Історія завантажень поки що порожня.</div>
+        <div id="historyList" class="history-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="clearHistoryBtn" type="button" class="btn btn-ghost text-danger">Очистити історію</button>
+        <button type="button" class="btn btn-primary" data-close-modal="historyModal">Закрити</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 4: UPDATE -->
+  <div id="updateModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div>
+          <h3 id="updateModalTitle" class="modal-title">⬆ Доступне оновлення YoinkDL</h3>
+          <div id="updateVersionMeta" class="modal-subtitle"></div>
+        </div>
+        <button type="button" class="modal-close-btn" data-close-modal="updateModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="updateChangelog" class="changelog-box"></div>
+        <div id="updateProgressWrap" class="update-progress-wrap hidden">
+          <div class="progress-track">
+            <div id="updateProgressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="updateProgressText" class="update-progress-text">Підготовка...</div>
+        </div>
+        <div id="updateErrorBox" class="preview-error hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="updateGithubBtn" type="button" class="btn btn-ghost">Відкрити на GitHub ↗</button>
+        <button id="updateLaterBtn" type="button" class="btn btn-secondary" data-close-modal="updateModal">Пізніше</button>
+        <button id="updateCancelBtn" type="button" class="btn btn-danger hidden">Скасувати</button>
+        <button id="updateInstallBtn" type="button" class="btn btn-success">Оновити зараз</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 5: CONFIRM DIALOG -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="confirmModalTitle" class="modal-title">Підтвердження</h3>
+        <button type="button" class="modal-close-btn" id="confirmCloseX">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmModalMessage" class="modal-desc"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="confirmCancelBtn" type="button" class="btn btn-secondary">Скасувати</button>
+        <button id="confirmOkBtn" type="button" class="btn btn-primary">Підтвердити</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

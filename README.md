@@ -23,7 +23,7 @@
 
 ---
 
-**YoinkDL (`ver. 9.1`)** — сучасний десктопний застосунок для **Windows 10 / 11** із темним інтерфейсом на базі **CustomTkinter**, візуальним таймлайном обрізки у стилі Telegram, обробкою локальних медіафайлів із ПК, підтримкою фото-галерей, системним треєм та автономним плагіном (**Manifest V3 + Native Messaging**) для **Chrome**, **Opera / Opera GX**, **Edge** і **Brave**.
+**YoinkDL (`ver. 10.0`)** — сучасний десктопний застосунок для **Windows 10 / 11** із GPU-прискореним темним інтерфейсом на базі **PyWebView (Edge WebView2)** (60–144 FPS), візуальним таймлайном обрізки у стилі Telegram, обробкою локальних медіафайлів із ПК, підтримкою фото-галерей, системним треєм та автономним плагіном (**Manifest V3 + Native Messaging**) для **Chrome**, **Opera / Opera GX**, **Edge** і **Brave**.
 
 Працює на **100% локально** на комп'ютері користувача (без реклами, телеметрії чи сторонніх серверів) поверх відкритих інструментів **yt-dlp**, **gallery-dl**, **FFmpeg / FFplay / FFprobe** та **Deno**. Підтримує **YouTube**, **TikTok**, **Suno**, **Reddit** та понад **1000 інших сайтів**.
 
@@ -86,7 +86,9 @@
 
 ```text
 YoinkDL/
-├── yoinkdl.py                 # Головний десктопний застосунок (CustomTkinter, локальні файли, галереї, трей, автооновлення)
+├── yoinkdl.py                 # Легка PyWebView-оболонка (Edge WebView2, трей, IPC, нативний Drag & Drop)
+├── yoinkdl_core.py            # Чистий headless-движок Python (yt-dlp, FFmpeg/FFplay, gallery-dl, Suno, автооновлення)
+├── ui/                        # GPU-прискорений інтерфейс (index.html, style.css, app.js, TelegramFilmstripTimeline)
 ├── yoinkdl_host.py            # Автономний Native Messaging Host (stdlib-only, холодний старт < 0.1 с)
 ├── browser_extension/         # Розширення Manifest V3 для Chrome / Opera / Opera GX / Edge
 │   ├── manifest.json
@@ -98,7 +100,7 @@ YoinkDL/
 ├── pack_releases.py           # Пакувальник YoinkDL_Portable.zip та легкого YoinkDL_Update.zip
 ├── build_exe.bat              # Повний цикл локальної збірки та створення обох ZIP-архівів
 ├── YoinkDL.bat                # Запуск із вихідного коду Python
-├── requirements.txt           # Залежності Python (customtkinter, pillow)
+├── requirements.txt           # Залежності Python (pywebview, pillow)
 ├── LICENSE                    # Ліцензія MIT
 └── ЯК_ВСТАНОВИТИ_ПЛАГІН.txt   # Покрокова текстова інструкція підключення плагіна
 ```

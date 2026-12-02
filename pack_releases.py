@@ -43,6 +43,7 @@ UPDATE_ALLOWED_TOP_ITEMS: frozenset[str] = frozenset(
         "YoinkDL.exe",
         "yoinkdl_host.exe",
         "_internal",
+        "ui",
         "browser_extension",
         "ЯК_ВСТАНОВИТИ_ПЛАГІН.txt",
     }
@@ -50,7 +51,7 @@ UPDATE_ALLOWED_TOP_ITEMS: frozenset[str] = frozenset(
 
 
 def _should_skip_common(rel_path: Path) -> bool:
-    if "__pycache__" in rel_path.parts:
+    if "__pycache__" in rel_path.parts or "_webview_cache" in rel_path.parts or "EBWebView" in rel_path.parts:
         return True
     if rel_path.name in EXCLUDED_RUNTIME_FILES or rel_path.name.endswith(".log"):
         return True
@@ -77,6 +78,9 @@ def build_portable_zip(dist_dir: Path = DIST_DIR, out_zip: Path = PORTABLE_ZIP) 
         bad = zf.testzip()
         if bad is not None:
             raise RuntimeError(f"Corrupt entry in {out_zip.name}: {bad}")
+        names = set(zf.namelist())
+        if "YoinkDL/_internal/ui/index.html" not in names and "YoinkDL/ui/index.html" not in names:
+            raise RuntimeError(f"Missing WebView UI assets (ui/index.html) in {out_zip.name}")
 
     if out_zip.exists():
         out_zip.unlink()
@@ -110,6 +114,9 @@ def build_update_zip(dist_dir: Path = DIST_DIR, out_zip: Path = UPDATE_ZIP) -> t
         bad = zf.testzip()
         if bad is not None:
             raise RuntimeError(f"Corrupt entry in {out_zip.name}: {bad}")
+        names = set(zf.namelist())
+        if "YoinkDL/_internal/ui/index.html" not in names and "YoinkDL/ui/index.html" not in names:
+            raise RuntimeError(f"Missing WebView UI assets (ui/index.html) in {out_zip.name}")
 
     if out_zip.exists():
         out_zip.unlink()

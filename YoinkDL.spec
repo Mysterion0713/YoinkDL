@@ -1,13 +1,26 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas_gui = [('icon.ico', '.'), ('icon.png', '.')]
+datas_gui = [('icon.ico', '.'), ('icon.png', '.'), ('ui', 'ui')]
 binaries_gui = []
-hiddenimports_gui = ['PIL.Image', 'PIL.ImageTk', 'PIL.ImageDraw', 'PIL._tkinter_finder']
-tmp_ret = collect_all('customtkinter')
-datas_gui += tmp_ret[0]
-binaries_gui += tmp_ret[1]
-hiddenimports_gui += tmp_ret[2]
+hiddenimports_gui = [
+    'yoinkdl_core',
+    'PIL.Image',
+    'PIL.ImageDraw',
+    'webview',
+    'webview.platforms.winforms',
+    'webview.platforms.edgechromium',
+    'bottle',
+    'clr',
+    'pythonnet',
+    'clr_loader',
+]
+
+for pkg_name in ('webview', 'pythonnet', 'clr_loader'):
+    pkg_datas, pkg_bins, pkg_hidden = collect_all(pkg_name)
+    datas_gui += pkg_datas
+    binaries_gui += pkg_bins
+    hiddenimports_gui += pkg_hidden
 
 a_gui = Analysis(
     ['yoinkdl.py'],
@@ -18,7 +31,23 @@ a_gui = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'customtkinter',
+        'tkinter',
+        '_tkinter',
+        'PIL.ImageTk',
+        'PIL._tkinter_finder',
+        'numpy',
+        'matplotlib',
+        'scipy',
+        'PyQt5',
+        'PyQt6',
+        'PySide2',
+        'PySide6',
+        'wx',
+        'gi',
+        'cefpython3',
+    ],
     noarchive=False,
     optimize=0,
 )
@@ -52,7 +81,17 @@ a_host = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['tkinter', '_tkinter', 'customtkinter', 'PIL', 'numpy'],
+    excludes=[
+        'tkinter',
+        '_tkinter',
+        'customtkinter',
+        'webview',
+        'pythonnet',
+        'clr_loader',
+        'bottle',
+        'PIL',
+        'numpy',
+    ],
     noarchive=False,
     optimize=0,
 )
