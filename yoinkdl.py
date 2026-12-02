@@ -57,16 +57,24 @@ except ImportError:
 
 
 APP_NAME = "YoinkDL"
-APP_VERSION = "8.3"
+APP_VERSION = "9.0"
 GITHUB_REPO = "Mysterion0713/YoinkDL"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_LATEST_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GALLERY_DL_API_URLS: tuple[str, ...] = (
+    "https://api.github.com/repos/mikf/gallery-dl/releases/latest",
+    "https://api.github.com/repos/gdl-org/builds/releases/latest",
+)
+GALLERY_DL_FALLBACK_URL = (
+    "https://github.com/gdl-org/builds/releases/latest/download/gallery-dl_windows.exe"
+)
 UPDATE_PRESERVE_FILES: frozenset[str] = frozenset(
     {
         "config.json",
         "history.json",
         "yt-dlp.exe",
+        "gallery-dl.exe",
         "ffmpeg.exe",
         "ffprobe.exe",
         "ffplay.exe",
@@ -74,6 +82,13 @@ UPDATE_PRESERVE_FILES: frozenset[str] = frozenset(
         "yoinkdl_native_host.json",
     }
 )
+LOCAL_VIDEO_EXTS: frozenset[str] = frozenset(
+    {".mp4", ".mkv", ".mov", ".webm", ".avi", ".ts"}
+)
+LOCAL_AUDIO_EXTS: frozenset[str] = frozenset(
+    {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus"}
+)
+LOCAL_MEDIA_EXTS: frozenset[str] = LOCAL_VIDEO_EXTS | LOCAL_AUDIO_EXTS
 APP_USER_MODEL_ID = "YoinkDL.App.1"
 NATIVE_HOST_NAME = "com.yoinkdl.host"
 FIXED_EXTENSION_ID = "jlbboiacdkdmghgmnhkkjabilhlkdnjh"
@@ -653,6 +668,591 @@ def find_ffplay() -> str | None:
 
 def is_tiktok_url(url: str) -> bool:
     return "tiktok.com" in url.lower()
+
+
+def get_gallery_dl_exe_path() -> Path:
+    return get_app_dir() / "gallery-dl.exe"
+
+
+def find_gallery_dl_exe() -> Path | None:
+    local_exe = get_gallery_dl_exe_path()
+    if local_exe.is_file():
+        return local_exe
+    in_path = shutil.which("gallery-dl")
+    if in_path:
+        return Path(in_path)
+    return None
+
+
+def resolve_gallery_dl_download_url(timeout: float = 10.0) -> str:
+    """Шукає актуальний Windows x64 бінарник gallery-dl у GitHub Releases (mikf/gallery-dl та gdl-org/builds)."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+    }
+    for api_url in GALLERY_DL_API_URLS:
+        try:
+            req = urllib.request.Request(api_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            assets = data.get("assets")
+            if not isinstance(assets, list):
+                continue
+            for item in assets:
+                if not isinstance(item, dict):
+                    continue
+                nm = str(item.get("name") or "").strip().lower()
+                dl = str(item.get("browser_download_url") or "").strip()
+                if not dl.startswith("https://") or not nm.endswith(".exe"):
+                    continue
+                if "x86" in nm and "x86_64" not in nm:
+                    continue
+                if nm in ("gallery-dl.exe", "gallery-dl_windows.exe") or "gallery-dl" in nm:
+                    return dl
+        except Exception:
+            continue
+    return GALLERY_DL_FALLBACK_URL
+
+
+def ensure_gallery_dl_exe(
+    progress_cb: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path:
+    """
+    Повертає шлях до gallery-dl.exe (поруч із YoinkDL.exe або в PATH).
+    Якщо відсутній — автоматично завантажує останній Windows-бінарник із GitHub Releases у папку програми.
+    """
+    existing = find_gallery_dl_exe()
+    if existing is not None:
+        return existing
+
+    target = get_gallery_dl_exe_path()
+    part_path = target.with_name(f"gallery-dl.{os.getpid()}.part")
+    if progress_cb is not None:
+        progress_cb("Пошук gallery-dl.exe на GitHub Releases...")
+    dl_url = resolve_gallery_dl_download_url(timeout=10.0)
+
+    try:
+        req = urllib.request.Request(dl_url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+        downloaded = 0
+        last_ui = 0.0
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            with part_path.open("wb") as out_f:
+                while True:
+                    if cancel_check is not None and cancel_check():
+                        raise InterruptedError("Завантаження gallery-dl.exe скасовано.")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
+                    if progress_cb is not None and now - last_ui >= 0.12:
+                        last_ui = now
+                        mb = downloaded / (1024 * 1024)
+                        if total > 0:
+                            pct = min(99, int((downloaded / total) * 100))
+                            progress_cb(f"Завантаження gallery-dl.exe з GitHub: {pct}% ({mb:.1f} МБ)...")
+                        else:
+                            progress_cb(f"Завантаження gallery-dl.exe з GitHub ({mb:.1f} МБ)...")
+
+        if not part_path.is_file() or part_path.stat().st_size < 512_000:
+            raise RuntimeError("Завантажений файл gallery-dl.exe неповний або пошкоджений.")
+        with part_path.open("rb") as chk_f:
+            if chk_f.read(2) != b"MZ":
+                raise RuntimeError("Некоректний PE-заголовок gallery-dl.exe.")
+
+        safe_atomic_replace(part_path, target)
+        return target
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        raise
+
+
+def is_direct_gallery_url(url: str) -> bool:
+    """
+    Повертає True для явних фото-URL (tiktok.com/.../photo/, reddit.com/gallery/, imgur/a/, pixiv/artworks/),
+    не перехоплюючи YouTube та TikTok /video/.
+    """
+    s = str(url or "").strip().lower()
+    if not s.startswith(("http://", "https://")):
+        return False
+    if any(dom in s for dom in ("youtube.com/", "youtu.be/", "music.youtube.com/", "suno.com/", "suno.ai/")):
+        return False
+    if re.search(r"tiktok\.com/(?:@[^/?#\s]+/)?photo/\d+", s):
+        return True
+    if "reddit.com/gallery/" in s:
+        return True
+    if re.search(r"imgur\.com/(?:a|gallery)/[a-z0-9]+", s):
+        return True
+    if "pixiv.net/" in s and "/artworks/" in s:
+        return True
+    return False
+
+
+def should_fallback_to_gallery_dl(err_text: str, url: str) -> bool:
+    """Повертає True, коли yt-dlp.exe повідомив про відсутність відео у фото-пості / галереї."""
+    s = str(url or "").strip().lower()
+    if not s.startswith(("http://", "https://")):
+        return False
+    if any(dom in s for dom in ("youtube.com/", "youtu.be/", "music.youtube.com/", "suno.com/", "suno.ai/")):
+        return False
+    low_err = str(err_text or "").lower()
+    if any(
+        marker in low_err
+        for marker in (
+            "no video formats found",
+            "there is no video",
+            "there's no video",
+            "no video could be found",
+        )
+    ):
+        return True
+    if "unsupported url" in low_err and "tiktok.com/" not in s:
+        return True
+    return False
+
+
+def derive_gallery_folder_name(
+    url: str,
+    preferred_title: str = "",
+    *,
+    clean_names: bool = False,
+) -> str:
+    """Формує охайну назву підпапки для збереження 2+ зображень галереї."""
+    raw = str(preferred_title or "").strip()
+    if not raw or raw.startswith(("http://", "https://")):
+        m_tt = re.search(r"tiktok\.com/@([^/?#\s]+)/(?:photo|video)/(\d+)", url, re.IGNORECASE)
+        m_rd = re.search(r"reddit\.com/gallery/([A-Za-z0-9_]+)", url, re.IGNORECASE)
+        if m_tt:
+            author = m_tt.group(1)
+            vid_id = m_tt.group(2)
+            raw = f"TikTok_{author}_{vid_id}" if author != "_" else f"TikTok_photo_{vid_id}"
+        elif m_rd:
+            raw = f"Reddit_gallery_{m_rd.group(1)}"
+        else:
+            parsed = urllib.parse.urlparse(url)
+            host = (parsed.netloc or "gallery").replace("www.", "").split(":")[0]
+            tail = [seg for seg in (parsed.path or "").split("/") if seg]
+            slug = "_".join(tail[-2:]) if tail else "images"
+            raw = f"{host}_{slug}"
+
+    if clean_names:
+        safe = clean_title_string(raw)
+    else:
+        safe = re.sub(r'[<>:"/\\|?*]', "_", raw).strip(" .")
+    return (safe[:110] if safe else "Gallery").strip(" .") or "Gallery"
+
+
+def build_gallery_dl_command(
+    gdl_exe: Path,
+    url: str,
+    stage_dir: Path,
+    *,
+    allow_playlist: bool = False,
+    cookies_browser: str = COOKIES_NONE,
+    cookies_file: str = "",
+) -> list[str]:
+    """Формує команду gallery-dl.exe із плоским виводом -D <stage_dir>, лімітом --range 1-50 та cookies."""
+    cmd = [
+        str(gdl_exe),
+        "--no-colors",
+        "-D",
+        str(stage_dir),
+    ]
+    if not allow_playlist:
+        cmd.extend(["--range", "1-50"])
+    if cookies_file and os.path.isfile(cookies_file):
+        cmd.extend(["--cookies", cookies_file])
+    elif cookies_browser and cookies_browser != COOKIES_NONE:
+        cmd.extend(["--cookies-from-browser", cookies_browser.lower()])
+    cmd.append(url)
+    return cmd
+
+
+def organize_downloaded_gallery_files(
+    stage_dir: Path,
+    output_dir: Path,
+    gallery_folder_name: str,
+    *,
+    clean_names: bool = False,
+    allow_overwrite: bool = False,
+) -> tuple[list[Path], Path | None]:
+    """
+    Переносить завантажені gallery-dl файли з тимчасової папки у output_dir:
+    - 1 файл  -> прямо в output_dir;
+    - 2+ файлів -> в одну чисту підпапку <output_dir>/<gallery_folder_name>/ без глибоких дерев.
+    """
+    candidates: list[tuple[float, str, Path]] = []
+    for p in stage_dir.rglob("*"):
+        if not p.is_file():
+            continue
+        low_n = p.name.lower()
+        if low_n.endswith((".part", ".temp", ".ytdl", ".tmp")):
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_size <= 0:
+            continue
+        candidates.append((st.st_mtime, p.name, p))
+
+    if not candidates:
+        return [], None
+
+    candidates.sort(key=lambda t: (t[0], t[1]))
+    src_files = [t[2] for t in candidates]
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _safe_target_file(dest_folder: Path, orig_file: Path) -> Path:
+        ext = orig_file.suffix or ".jpg"
+        stem_raw = orig_file.stem
+        if clean_names:
+            stem = clean_title_string(stem_raw)
+        else:
+            stem = re.sub(r'[<>:"/\\|?*]', "_", stem_raw).strip(" .")
+        stem = (stem[:135] if stem else "image").strip(" .") or "image"
+        cand = dest_folder / f"{stem}{ext}"
+        if allow_overwrite or not cand.exists():
+            return cand
+        idx = 1
+        while True:
+            alt = dest_folder / f"{stem}_{idx}{ext}"
+            if not alt.exists():
+                return alt
+            idx += 1
+
+    if len(src_files) == 1:
+        dest_one = _safe_target_file(output_dir, src_files[0])
+        if dest_one.exists() and allow_overwrite:
+            dest_one.unlink(missing_ok=True)
+        shutil.move(str(src_files[0]), str(dest_one))
+        return [dest_one], None
+
+    safe_folder = re.sub(r'[<>:"/\\|?*]', "_", gallery_folder_name).strip(" .") or "Gallery"
+    gal_dir = output_dir / safe_folder
+    if gal_dir.exists() and not allow_overwrite:
+        try:
+            has_existing = any(gal_dir.iterdir())
+        except OSError:
+            has_existing = False
+        if has_existing:
+            idx_d = 1
+            while True:
+                alt_dir = output_dir / f"{safe_folder}_{idx_d}"
+                if not alt_dir.exists():
+                    gal_dir = alt_dir
+                    break
+                idx_d += 1
+    gal_dir.mkdir(parents=True, exist_ok=True)
+
+    moved_list: list[Path] = []
+    for idx_f, sf in enumerate(src_files, start=1):
+        dest_f = _safe_target_file(gal_dir, sf)
+        # Якщо всередині однієї галереї імена збіглися, додаємо індекс навіть при allow_overwrite
+        if dest_f in moved_list:
+            dest_f = gal_dir / f"{dest_f.stem}_{idx_f:02d}{dest_f.suffix}"
+        elif dest_f.exists() and allow_overwrite:
+            dest_f.unlink(missing_ok=True)
+        shutil.move(str(sf), str(dest_f))
+        moved_list.append(dest_f)
+
+    return moved_list, gal_dir
+
+
+def normalize_local_media_path(raw: str) -> str | None:
+    """
+    Нормалізує локальний шлях медіафайлу з ПК:
+    знімає зовнішні {...} (tkinterdnd2), "..." / '...' («Копіювати як шлях»),
+    розкодовує file:/// URI та перевіряє os.path.isfile(...) і розширення LOCAL_MEDIA_EXTS.
+    """
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    s = lines[0]
+
+    # Якщо перетягнуто кілька шляхів tkinterdnd2 у форматі "{C:/path 1.mp4} {C:/path 2.mp4}"
+    if s.startswith("{") and "}" in s:
+        m_brace = re.match(r"^\{([^}]+)\}", s)
+        if m_brace:
+            s = m_brace.group(1).strip()
+
+    for _ in range(4):
+        if len(s) >= 2 and (
+            (s[0] == "{" and s[-1] == "}")
+            or (s[0] == '"' and s[-1] == '"')
+            or (s[0] == "'" and s[-1] == "'")
+        ):
+            s = s[1:-1].strip()
+        else:
+            break
+
+    low = s.lower()
+    if low.startswith(("http://", "https://")):
+        return None
+
+    if low.startswith("file://"):
+        try:
+            parsed_uri = urllib.parse.urlparse(s)
+            uri_path = urllib.parse.unquote(parsed_uri.path or "")
+            if parsed_uri.netloc and parsed_uri.netloc.lower() != "localhost":
+                s = f"//{parsed_uri.netloc}{uri_path}"
+            elif re.match(r"^/[A-Za-z]:", uri_path):
+                s = uri_path[1:]
+            else:
+                s = uri_path
+        except Exception:
+            return None
+
+    if not s:
+        return None
+    cand = os.path.normpath(os.path.expanduser(s))
+    ext = os.path.splitext(cand)[1].lower()
+    if ext not in LOCAL_MEDIA_EXTS:
+        return None
+    try:
+        if not os.path.isfile(cand):
+            return None
+        return str(Path(cand).resolve())
+    except OSError:
+        return os.path.abspath(cand) if os.path.isfile(cand) else None
+
+
+def is_safe_temp_preview_file(filepath: Path | str) -> bool:
+    """
+    ЗАПОБІЖНИК №1: дозволяє видалення ТІЛЬКИ тимчасових прев'ю-файлів YoinkDL
+    всередині системної папки tempfile.gettempdir() з префіксом yoinkdl_prev_ / yoinkdl_suno_prev_.
+    """
+    try:
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        cand = Path(filepath).resolve()
+    except OSError:
+        return False
+    if tmp_root not in cand.parents:
+        return False
+    return cand.name.lower().startswith(("yoinkdl_prev_", "yoinkdl_suno_prev_"))
+
+
+def build_safe_local_output_path(
+    src_path: Path,
+    output_dir: Path,
+    suffix_tag: str,
+    out_ext: str,
+    *,
+    clean_names: bool = False,
+    allow_overwrite: bool = False,
+) -> Path:
+    """
+    ЗАПОБІЖНИК №2: формує безпечне вихідне ім'я файлу з обов'язковим суфіксом
+    і ГАРАНТОВАНО ніколи не повертає шлях, що збігається з оригінальним src_path.
+    """
+    try:
+        src_resolved_norm = os.path.normcase(str(src_path.resolve()))
+    except OSError:
+        src_resolved_norm = os.path.normcase(os.path.abspath(str(src_path)))
+
+    raw_stem = src_path.stem
+    if clean_names:
+        base_stem = clean_title_string(raw_stem)
+    else:
+        base_stem = re.sub(r'[<>:"/\\|?*]', "_", raw_stem).strip(" .")
+    base_stem = (base_stem[:135] if base_stem else "media").strip(" .") or "media"
+
+    eff_suffix = suffix_tag if suffix_tag else "_converted"
+    if not out_ext.startswith("."):
+        out_ext = "." + out_ext
+
+    def _collides_with_source(p: Path) -> bool:
+        try:
+            cand_norm = os.path.normcase(str(p.resolve()))
+        except OSError:
+            cand_norm = os.path.normcase(os.path.abspath(str(p)))
+        return cand_norm == src_resolved_norm
+
+    first_cand = output_dir / f"{base_stem}{eff_suffix}{out_ext}"
+    if not _collides_with_source(first_cand) and (allow_overwrite or not first_cand.exists()):
+        return first_cand
+
+    idx = 1
+    while True:
+        cand = output_dir / f"{base_stem}{eff_suffix}_{idx}{out_ext}"
+        if not _collides_with_source(cand) and (allow_overwrite or not cand.exists()):
+            return cand
+        idx += 1
+
+
+def inspect_local_media_file(
+    filepath: str,
+    ffprobe_exe: str | None,
+    ffmpeg_exe: str | None,
+) -> tuple[dict[str, Any], Any, str | None, str | None, bool]:
+    """
+    Аналізує локальний медіафайл через ffprobe.exe (назва, кодек, роздільність, тривалість,
+    реальний розмір у байтах, наявність відео/аудіо) та витягує мініатюру першого кадру або обкладинки.
+    """
+    p = Path(filepath)
+    if not p.is_file():
+        raise FileNotFoundError(f"Локальний файл не знайдено: {filepath}")
+
+    file_bytes = p.stat().st_size
+    ext_low = p.suffix.lower()
+    ext_label = ext_low.lstrip(".").upper() or "MEDIA"
+
+    duration_sec = 0.0
+    has_video = ext_low in LOCAL_VIDEO_EXTS
+    has_audio = ext_low in LOCAL_AUDIO_EXTS
+    has_attached_cover = False
+    v_codec = ""
+    a_codec = ""
+    width = 0
+    height = 0
+
+    if ffprobe_exe:
+        res = subprocess.run(
+            [
+                ffprobe_exe,
+                "-v",
+                "error",
+                "-show_format",
+                "-show_streams",
+                "-of",
+                "json",
+                str(p),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+            timeout=15,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            probe_data = json.loads(res.stdout)
+            fmt_obj = probe_data.get("format") or {}
+            streams = probe_data.get("streams") or []
+
+            try:
+                duration_sec = max(0.0, float(fmt_obj.get("duration") or 0.0))
+            except (TypeError, ValueError):
+                duration_sec = 0.0
+
+            real_v_streams: list[dict[str, Any]] = []
+            a_streams: list[dict[str, Any]] = []
+            for st in streams:
+                if not isinstance(st, dict):
+                    continue
+                ctype = str(st.get("codec_type") or "").lower()
+                cname = str(st.get("codec_name") or "").lower()
+                disp = st.get("disposition") or {}
+                attached = int(disp.get("attached_pic") or 0) == 1
+                if duration_sec <= 0.0:
+                    try:
+                        st_dur = float(st.get("duration") or 0.0)
+                        if st_dur > duration_sec:
+                            duration_sec = st_dur
+                    except (TypeError, ValueError):
+                        pass
+
+                if ctype == "video":
+                    if attached or (ext_low in LOCAL_AUDIO_EXTS and cname in ("mjpeg", "png", "bmp", "webp")):
+                        has_attached_cover = True
+                    else:
+                        real_v_streams.append(st)
+                elif ctype == "audio":
+                    a_streams.append(st)
+
+            has_video = len(real_v_streams) > 0
+            has_audio = len(a_streams) > 0
+            if has_video:
+                vs0 = real_v_streams[0]
+                v_codec = str(vs0.get("codec_name") or "").upper()
+                width = int(vs0.get("width") or 0)
+                height = int(vs0.get("height") or 0)
+            if has_audio:
+                as0 = a_streams[0]
+                a_codec = str(as0.get("codec_name") or "").upper()
+
+    meta_parts = [f"Локальний {ext_label}"]
+    if has_video:
+        if v_codec:
+            meta_parts.append(v_codec)
+        if width > 0 and height > 0:
+            meta_parts.append(f"{width}×{height}")
+        if not has_audio:
+            meta_parts.append("без звуку")
+    elif has_audio:
+        if a_codec:
+            meta_parts.append(a_codec)
+
+    pil_thumb = None
+    Image, _ = _get_pil()
+    if ffmpeg_exe and Image is not None and (has_video or has_attached_cover):
+        seek_pos = min(1.0, max(0.0, duration_sec * 0.08)) if (has_video and duration_sec > 0.4) else 0.0
+        thumb_cmd = [ffmpeg_exe, "-hide_banner", "-loglevel", "error"]
+        if seek_pos > 0.02:
+            thumb_cmd.extend(["-ss", f"{seek_pos:.2f}"])
+        thumb_cmd.extend(
+            [
+                "-i",
+                str(p),
+                "-an",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=224:128:force_original_aspect_ratio=decrease,pad=224:128:(ow-iw)/2:(oh-ih)/2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-",
+            ]
+        )
+        try:
+            t_res = subprocess.run(
+                thumb_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=10,
+            )
+            if t_res.returncode == 0 and t_res.stdout:
+                pil_thumb = Image.open(io.BytesIO(t_res.stdout)).convert("RGB")
+                pil_thumb.thumbnail((224, 128), Image.Resampling.LANCZOS)
+        except Exception:
+            pil_thumb = None
+
+    info: dict[str, Any] = {
+        "id": p.stem,
+        "title": p.name,
+        "uploader": " · ".join(meta_parts),
+        "duration": duration_sec,
+        "filesize": file_bytes,
+        "webpage_url": str(p),
+        "_is_local_file": True,
+        "_local_path": str(p),
+        "_local_has_video": has_video,
+        "_local_has_audio": has_audio,
+        "_local_has_cover": has_attached_cover,
+        "_local_file_bytes": file_bytes,
+        "_local_v_codec": v_codec.lower(),
+        "_local_a_codec": a_codec.lower(),
+        "_local_width": width,
+        "_local_height": height,
+    }
+    v_url = str(p) if has_video else None
+    a_url = str(p) if (has_audio or not has_video) else None
+    is_combined = bool(has_video and has_audio)
+    return info, pil_thumb, v_url, a_url, is_combined
 
 
 SUNO_BROWSER_UA = (
@@ -2552,6 +3152,15 @@ def build_video_encoder_args(
                 f"{video_kbps * 2}k",
             ]
         )
+    else:
+        if encoder == "h264_nvenc":
+            args.extend(["-cq", "21"])
+        elif encoder == "h264_qsv":
+            args.extend(["-global_quality", "21"])
+        elif encoder == "h264_amf":
+            args.extend(["-rc", "cqp", "-qp_i", "21", "-qp_p", "21"])
+        else:
+            args.extend(["-crf", "20"])
     return args
 
 
@@ -2859,6 +3468,10 @@ def estimate_media_size_str(
     mute_audio: bool = False,
     audio_quality: str = AUDIO_Q_MP3_320,
 ) -> str:
+    if info.get("_is_local_file"):
+        local_b = int(info.get("_local_file_bytes") or info.get("filesize") or 0)
+        if local_b > 0:
+            return format_archive_size(local_b)
     total_bytes = estimate_full_media_bytes(
         info, mode, quality, mute_audio=mute_audio, audio_quality=audio_quality
     )
@@ -3719,7 +4332,7 @@ class CTkUpdateDialog(ctk.CTkToplevel):
                 relaunch=True,
                 kill_host=True,
             )
-            bat_path.write_text(bat_script, encoding="utf-8")
+            bat_path.write_bytes(bat_script.encode("utf-8"))
 
             self.app_ref._debug_log(
                 "UPDATE",
@@ -4881,6 +5494,9 @@ class YoinkDLApp(ctk.CTk):
         tracked = list(self._temp_preview_files)
         remaining_tracked: set[Path] = set()
         for p in tracked:
+            if not is_safe_temp_preview_file(p):
+                # ЗАПОБІЖНИК №1: ніколи не видаляємо файли поза %TEMP%\yoinkdl_prev_*
+                continue
             if _is_protected(p):
                 remaining_tracked.add(p)
                 continue
@@ -4907,7 +5523,7 @@ class YoinkDLApp(ctk.CTk):
                 if not fn.lower().startswith(("yoinkdl_prev_", "yoinkdl_suno_prev_")):
                     continue
                 fp = tmp_root / fn
-                if _is_protected(fp):
+                if not is_safe_temp_preview_file(fp) or _is_protected(fp):
                     continue
                 if fp.is_file():
                     try:
@@ -5331,16 +5947,26 @@ class YoinkDLApp(ctk.CTk):
         return None
 
     def _on_url_pasted(self) -> None:
-        url = self.url_entry.get().strip()
-        if not url:
+        raw = self.url_entry.get().strip()
+        if not raw:
+            return
+        local_media = normalize_local_media_path(raw)
+        if local_media is not None:
+            if raw != local_media:
+                self.url_entry.delete(0, "end")
+                self.url_entry.insert(0, local_media)
+            self._auto_inspect_if_needed(local_media)
             return
         self._check_url_for_timestamp()
-        if url.startswith(("http://", "https://")):
-            self._auto_inspect_if_needed(url)
+        if raw.startswith(("http://", "https://")):
+            self._auto_inspect_if_needed(raw)
 
     def _auto_inspect_if_needed(self, url: str) -> None:
         clean_url = url.strip()
-        if not clean_url.startswith(("http://", "https://")):
+        local_media = normalize_local_media_path(clean_url)
+        if local_media is not None:
+            clean_url = local_media
+        elif not clean_url.startswith(("http://", "https://")):
             return
         if self.is_inspecting and self._currently_inspecting_url == clean_url:
             return
@@ -5350,6 +5976,37 @@ class YoinkDLApp(ctk.CTk):
         ):
             return
         self._start_inspect_url(force=False)
+
+    def _choose_local_media_file(self) -> None:
+        if self.is_downloading or self.is_updating or self.is_bootstrapping_ytdlp:
+            return
+        cur_dir = self.output_dir_var.get().strip()
+        init_dir = cur_dir if os.path.isdir(cur_dir) else get_default_downloads_dir()
+        chosen = filedialog.askopenfilename(
+            title="Оберіть локальний відео- або аудіофайл",
+            initialdir=init_dir,
+            filetypes=[
+                (
+                    "Відео та аудіо",
+                    "*.mp4 *.mkv *.mov *.webm *.avi *.ts *.mp3 *.m4a *.wav *.flac *.ogg *.opus",
+                ),
+                ("Відеофайли", "*.mp4 *.mkv *.mov *.webm *.avi *.ts"),
+                ("Аудіофайли", "*.mp3 *.m4a *.wav *.flac *.ogg *.opus"),
+                ("Усі файли", "*.*"),
+            ],
+        )
+        if not chosen:
+            return
+        norm = normalize_local_media_path(chosen)
+        if norm is None:
+            self._set_status(
+                "Непідтримуваний формат файлу. Оберіть відео (.mp4/.mkv/.mov/.webm/.avi/.ts) або аудіо (.mp3/.m4a/.wav/.flac/.ogg/.opus).",
+                COLORS["warning"],
+            )
+            return
+        self.url_entry.delete(0, "end")
+        self.url_entry.insert(0, norm)
+        self._start_inspect_url(force=True)
 
     def _setup_optional_drag_and_drop(self) -> None:
         try:
@@ -5365,10 +6022,16 @@ class YoinkDLApp(ctk.CTk):
             pass
 
     def _on_dnd_drop(self, event: Any) -> None:
-        data = str(getattr(event, "data", "") or "").strip().strip("{}")
-        if not data:
+        raw_data = str(getattr(event, "data", "") or "").strip()
+        if not raw_data:
             return
-        first_line = data.splitlines()[0].strip()
+        local_media = normalize_local_media_path(raw_data)
+        if local_media is not None:
+            self.url_entry.delete(0, "end")
+            self.url_entry.insert(0, local_media)
+            self._on_url_pasted()
+            return
+        first_line = raw_data.strip("{}").splitlines()[0].strip()
         if first_line.startswith(("http://", "https://")):
             self.url_entry.delete(0, "end")
             self.url_entry.insert(0, first_line)
@@ -5993,7 +6656,7 @@ class YoinkDLApp(ctk.CTk):
 
         ctk.CTkLabel(
             url_card,
-            text="Посилання на відео або аудіо",
+            text="Посилання або локальний медіафайл з ПК",
             font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
             text_color=COLORS["text"],
             anchor="w",
@@ -6005,7 +6668,7 @@ class YoinkDLApp(ctk.CTk):
 
         self.url_entry = ctk.CTkEntry(
             url_row,
-            placeholder_text="https://www.youtube.com/watch?v=... або посилання з TikTok",
+            placeholder_text="https://... або оберіть / перетягніть медіафайл з ПК",
             font=ctk.CTkFont(family="Segoe UI", size=13),
             fg_color=COLORS["input_bg"],
             border_color=COLORS["card_border"],
@@ -6016,6 +6679,19 @@ class YoinkDLApp(ctk.CTk):
         self.url_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.url_entry.bind("<Return>", lambda _e: self._start_download())
         self.url_entry.bind("<KeyRelease>", lambda _e: self._check_url_for_timestamp())
+
+        self.local_file_btn = ctk.CTkButton(
+            url_row,
+            text="📂 Файл",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            fg_color=COLORS["secondary"],
+            hover_color=COLORS["secondary_hover"],
+            height=38,
+            width=92,
+            corner_radius=8,
+            command=self._choose_local_media_file,
+        )
+        self.local_file_btn.grid(row=0, column=1, padx=(0, 6))
 
         self.inspect_btn = ctk.CTkButton(
             url_row,
@@ -6028,7 +6704,7 @@ class YoinkDLApp(ctk.CTk):
             corner_radius=8,
             command=lambda: self._start_inspect_url(force=True),
         )
-        self.inspect_btn.grid(row=0, column=1, padx=(0, 6))
+        self.inspect_btn.grid(row=0, column=2, padx=(0, 6))
 
         self.paste_btn = ctk.CTkButton(
             url_row,
@@ -6041,7 +6717,7 @@ class YoinkDLApp(ctk.CTk):
             corner_radius=8,
             command=self._paste_from_clipboard,
         )
-        self.paste_btn.grid(row=0, column=2, padx=(0, 6))
+        self.paste_btn.grid(row=0, column=3, padx=(0, 6))
 
         self.clear_btn = ctk.CTkButton(
             url_row,
@@ -6054,7 +6730,7 @@ class YoinkDLApp(ctk.CTk):
             corner_radius=8,
             command=lambda: self._full_reset(clear_url=True),
         )
-        self.clear_btn.grid(row=0, column=3)
+        self.clear_btn.grid(row=0, column=4)
 
         # 3b. Компактна картка прев'ю (усередині url_card через pack)
         self.preview_card = ctk.CTkFrame(
@@ -8379,10 +9055,24 @@ class YoinkDLApp(ctk.CTk):
         )
         had_cached_before = (
             self.cached_stream_webpage_url == url
-            and bool(self.cached_video_stream_url)
+            and bool(self.cached_video_stream_url or self.cached_audio_stream_url)
         )
+        local_media = normalize_local_media_path(url)
+        if local_media is not None:
+            has_vid = bool(
+                (self.last_preview_info or {}).get(
+                    "_local_has_video",
+                    Path(local_media).suffix.lower() in LOCAL_VIDEO_EXTS,
+                )
+            )
+            v_url = local_media if has_vid else None
+            a_url = local_media
+            headers = {}
+            is_combined = has_vid
+            err_reason = ""
+            had_cached_before = False
         # Для TikTok одразу готуємо/перевикористовуємо локальний прев'ю-файл (обходить 403 TLS на CDN)
-        if is_tiktok_url(url):
+        elif is_tiktok_url(url):
             local_tt = self._ensure_local_preview_file(
                 url,
                 cookies_browser=cookies_browser,
@@ -8734,6 +9424,7 @@ class YoinkDLApp(ctk.CTk):
             if (
                 req_id == self._ffplay_req_id
                 and ret_code != 0
+                and local_media is None
                 and not is_suno_url(url)
                 and not (v_url and os.path.isfile(v_url))
             ):
@@ -9090,15 +9781,21 @@ class YoinkDLApp(ctk.CTk):
 
         url = self.url_entry.get().strip()
         if not url:
-            self._set_status("Вставте посилання для перевірки.", COLORS["warning"])
+            self._set_status("Вставте посилання або оберіть медіафайл для перевірки.", COLORS["warning"])
             self.url_entry.focus_set()
             return
+
+        local_media = normalize_local_media_path(url)
+        if local_media is not None and url != local_media:
+            url = local_media
+            self.url_entry.delete(0, "end")
+            self.url_entry.insert(0, local_media)
 
         if not force and self.is_inspecting and self._currently_inspecting_url == url:
             return
 
         ytdlp_exe = find_ytdlp_exe()
-        if ytdlp_exe is None:
+        if ytdlp_exe is None and local_media is None:
             self.is_bootstrapping_ytdlp = True
             self._set_controls_busy(True, downloading=False)
             self._set_status("Завантаження yt-dlp.exe з GitHub...", COLORS["text"])
@@ -9166,7 +9863,7 @@ class YoinkDLApp(ctk.CTk):
     def _inspect_url_worker(
         self,
         req_id: int,
-        ytdlp_exe: Path,
+        ytdlp_exe: Path | None,
         url: str,
         cookies_browser: str,
         cookies_file: str,
@@ -9179,7 +9876,57 @@ class YoinkDLApp(ctk.CTk):
                 )
                 return
 
+            local_media = normalize_local_media_path(url)
+            if local_media is not None:
+                self._debug_log(
+                    "INSPECT",
+                    f"req#{req_id} Локальний медіафайл — аналіз через ffprobe.exe (без yt-dlp.exe): {local_media}",
+                )
+                info_loc, thumb_loc, v_loc, a_loc, comb_loc = inspect_local_media_file(
+                    local_media,
+                    ffprobe_exe=find_ffprobe(),
+                    ffmpeg_exe=self.ffmpeg_path or find_ffmpeg(),
+                )
+                if req_id == self._inspect_req_id:
+                    self._post_ui(
+                        self._finish_inspect_success,
+                        req_id,
+                        local_media,
+                        info_loc,
+                        thumb_loc,
+                        v_loc,
+                        a_loc,
+                        {},
+                        comb_loc,
+                    )
+                return
+
+            assert ytdlp_exe is not None
             info: dict[str, Any] | None = None
+            if is_direct_gallery_url(url):
+                self._debug_log("INSPECT", f"req#{req_id} Фото/галерея URL (gallery-dl): {url}")
+                gal_title = derive_gallery_folder_name(url)
+                info_gal: dict[str, Any] = {
+                    "id": gal_title,
+                    "title": gal_title,
+                    "uploader": "Фото-галерея / Зображення (gallery-dl)",
+                    "duration": 0.0,
+                    "webpage_url": url,
+                    "_is_gallery": True,
+                }
+                if req_id == self._inspect_req_id:
+                    self._post_ui(
+                        self._finish_inspect_success,
+                        req_id,
+                        url,
+                        info_gal,
+                        None,
+                        None,
+                        None,
+                        {},
+                        False,
+                    )
+                return
             if is_suno_url(url):
                 self._debug_log(
                     "INSPECT",
@@ -9262,6 +10009,33 @@ class YoinkDLApp(ctk.CTk):
 
                 if ret_code != 0 or not (out_str or "").strip():
                     err_text = (err_str or "").strip()
+                    if should_fallback_to_gallery_dl(err_text or out_str or "", url):
+                        self._debug_log(
+                            "INSPECT",
+                            f"req#{req_id} yt-dlp повідомив про фото/галерею — показ картки gallery-dl для {url}",
+                        )
+                        gal_title = derive_gallery_folder_name(url)
+                        info_fb: dict[str, Any] = {
+                            "id": gal_title,
+                            "title": gal_title,
+                            "uploader": "Фото-галерея / Зображення (gallery-dl)",
+                            "duration": 0.0,
+                            "webpage_url": url,
+                            "_is_gallery": True,
+                        }
+                        if req_id == self._inspect_req_id:
+                            self._post_ui(
+                                self._finish_inspect_success,
+                                req_id,
+                                url,
+                                info_fb,
+                                None,
+                                None,
+                                None,
+                                {},
+                                False,
+                            )
+                        return
                     self._debug_log(
                         "INSPECT_ERR",
                         f"req#{req_id} збій перевірки (code={ret_code}, url={url}): {format_log_tail(err_text or out_str)}",
@@ -9412,15 +10186,33 @@ class YoinkDLApp(ctk.CTk):
         duration_sec = float(duration_raw) if isinstance(duration_raw, (int, float)) and duration_raw > 0 else 0.0
         dur_str = format_duration(duration_sec) if duration_sec > 0 else "Прямий ефір / ∞"
 
+        is_gallery = bool(info.get("_is_gallery"))
+        is_local_file = bool(info.get("_is_local_file"))
+        local_audio_only = is_local_file and not bool(info.get("_local_has_video"))
+        if local_audio_only and self.mode_switch.get() != MODE_AUDIO:
+            self.mode_switch.set(MODE_AUDIO)
+            self._on_mode_changed(MODE_AUDIO)
+
         mode = self.mode_switch.get()
         quality = self.quality_var.get()
-        size_str = estimate_media_size_str(
-            info,
-            mode=mode,
-            quality=quality,
-            mute_audio=bool(self.mute_var.get()),
-            audio_quality=self.audio_quality_var.get(),
-        )
+        if is_gallery:
+            dur_str = "Фото-пост / Галерея"
+            size_str = "Зображення"
+            if self.clip_var.get():
+                self._syncing_clip = True
+                self.clip_var.set(False)
+                self.clip_frame.pack_forget()
+                self._syncing_clip = False
+                self._sync_dynamic_panels_host()
+            self.clip_cb.configure(state="disabled")
+        else:
+            size_str = estimate_media_size_str(
+                info,
+                mode=mode,
+                quality=quality,
+                mute_audio=bool(self.mute_var.get()),
+                audio_quality=self.audio_quality_var.get(),
+            )
 
         if pil_thumb is not None:
             self._preview_thumb_img = ctk.CTkImage(
@@ -9430,7 +10222,8 @@ class YoinkDLApp(ctk.CTk):
             )
             self.preview_thumb_label.configure(image=self._preview_thumb_img, text="")
         else:
-            self._clear_ctk_label_image(self.preview_thumb_label, "🎬")
+            fallback_icon = "🎵" if local_audio_only else ("🖼" if info.get("_is_gallery") else "🎬")
+            self._clear_ctk_label_image(self.preview_thumb_label, fallback_icon)
             self._preview_thumb_img = None
 
         self.preview_title_label.configure(
@@ -9442,10 +10235,15 @@ class YoinkDLApp(ctk.CTk):
         )
 
         self._configure_clip_sliders_for_duration(duration_sec)
-        self._check_url_for_timestamp()
+        if not is_local_file:
+            self._check_url_for_timestamp()
         self._update_clip_info_bar()
 
-        self._start_filmstrip_generation(info, v_url, hdrs, duration_sec)
+        if v_url:
+            self._start_filmstrip_generation(info, v_url, hdrs, duration_sec)
+        else:
+            self._filmstrip_gen_id += 1
+            self.timeline_canvas.set_tiles([])
 
         if self.clip_var.get() and self.mode_switch.get() == MODE_VIDEO and v_url:
             self._schedule_frame_thumb_update("start", delay_ms=40)
@@ -10006,6 +10804,7 @@ class YoinkDLApp(ctk.CTk):
         state = "disabled" if busy else "normal"
         self.dir_entry.configure(state=state)
         self.browse_btn.configure(state=state)
+        self.local_file_btn.configure(state=state)
         self.download_btn.configure(state=state)
         self.update_btn.configure(state=state)
         self.run_queue_btn.configure(state=state)
@@ -10258,8 +11057,20 @@ class YoinkDLApp(ctk.CTk):
         if not run_queue_only and self.clip_var.get() and not self._validate_clip_range():
             return
 
+        local_direct = normalize_local_media_path(url) if (not run_queue_only and url) else None
+        if local_direct is not None and url != local_direct:
+            url = local_direct
+            self.url_entry.delete(0, "end")
+            self.url_entry.insert(0, local_direct)
+
+        all_tasks_local = (
+            (run_queue_only or local_direct is not None)
+            and all(normalize_local_media_path(it.url) is not None for it in waiting_items)
+            and (local_direct is not None or bool(waiting_items))
+        )
+
         ytdlp_exe = find_ytdlp_exe()
-        if ytdlp_exe is None:
+        if ytdlp_exe is None and not all_tasks_local:
             self.is_bootstrapping_ytdlp = True
             self._set_controls_busy(True, downloading=False)
             self._set_status("Завантаження yt-dlp.exe з GitHub...", COLORS["text"])
@@ -10270,6 +11081,8 @@ class YoinkDLApp(ctk.CTk):
                 daemon=True,
             ).start()
             return
+        if ytdlp_exe is None:
+            ytdlp_exe = get_ytdlp_exe_path()
 
         if not self.ffmpeg_path:
             self.ffmpeg_path = find_ffmpeg()
@@ -11019,6 +11832,626 @@ class YoinkDLApp(ctk.CTk):
         self._post_ui(self._log, f"Файл (Suno): {Path(final_file).name}")
         return True, "Трек Suno завантажено успішно!", False
 
+    def _run_ffmpeg_with_progress(
+        self,
+        cmd_without_output: list[str],
+        tmp_out: Path,
+        target_dur: float,
+        queued_task: QueueItem | None,
+    ) -> tuple[int, str]:
+        """
+        Запускає FFmpeg із -progress pipe:1 -nostats, оновлюючи прогрес-бар через _post_ui,
+        підтримуючи миттєве скасування та гарантоване видалення недописаного tmp_out при збої/скасуванні.
+        """
+        full_cmd = list(cmd_without_output) + [
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            str(tmp_out),
+        ]
+        err_lines: deque[str] = deque(maxlen=15)
+        proc: subprocess.Popen | None = None
+
+        def _drain_stderr(stream: Any) -> None:
+            try:
+                for ln in stream:
+                    s = ln.strip()
+                    if s:
+                        err_lines.append(s)
+            except Exception:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        try:
+            proc = subprocess.Popen(
+                full_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=make_utf8_env(),
+                creationflags=CREATE_NO_WINDOW,
+            )
+            self._register_proc(proc)
+            if proc.stderr is not None:
+                threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True).start()
+
+            cur_sec = 0.0
+            speed_str = ""
+            speed_mult = 0.0
+            last_emit = 0.0
+            eff_dur = max(0.1, float(target_dur))
+
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if self.cancel_requested or self.cancel_event.is_set():
+                    kill_process_tree(proc, non_blocking=False)
+                    break
+                line = raw_line.strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if k == "out_time_us":
+                    try:
+                        us_val = int(v)
+                        if us_val >= 0:
+                            cur_sec = us_val / 1_000_000.0
+                    except ValueError:
+                        pass
+                elif k == "out_time" and cur_sec <= 0.0:
+                    parsed_tc = parse_timecode_to_seconds(v)
+                    if parsed_tc is not None and parsed_tc >= 0:
+                        cur_sec = float(parsed_tc)
+                elif k == "speed":
+                    if v and v != "N/A":
+                        speed_str = v
+                        m_sp = re.match(r"(\d+(?:\.\d+)?)x", v)
+                        speed_mult = float(m_sp.group(1)) if m_sp else 0.0
+                elif k == "progress":
+                    now = time.monotonic()
+                    if v == "end":
+                        self._post_ui(
+                            self._handle_progress_line,
+                            f"YOINK_PROGRESS|99.5%|{speed_str or 'NA'}|00:00",
+                            queued_task,
+                        )
+                    elif now - last_emit >= 0.08:
+                        last_emit = now
+                        pct = min(99.0, max(0.0, (cur_sec / eff_dur) * 100.0))
+                        if speed_mult > 0.05 and eff_dur > cur_sec:
+                            eta_s = max(0.0, (eff_dur - cur_sec) / speed_mult)
+                            eta_txt = format_duration(eta_s)
+                        else:
+                            eta_txt = "NA"
+                        self._post_ui(
+                            self._handle_progress_line,
+                            f"YOINK_PROGRESS|{pct:.1f}%|{speed_str or 'NA'}|{eta_txt}",
+                            queued_task,
+                        )
+
+            if self.cancel_requested or self.cancel_event.is_set():
+                kill_process_tree(proc, non_blocking=False)
+                rc = -1
+            else:
+                rc = int(proc.wait() or 0)
+            return rc, "\n".join(err_lines)
+        except Exception as exc:
+            if proc is not None and proc.poll() is None:
+                kill_process_tree(proc, non_blocking=False)
+            return -1, str(exc)
+        finally:
+            if proc is not None:
+                self._unregister_proc(proc)
+            if self.cancel_requested or self.cancel_event.is_set():
+                tmp_out.unlink(missing_ok=True)
+
+    def _execute_local_media_task(
+        self,
+        local_src: str,
+        task: QueueItem,
+        is_queued: bool,
+        auto_copy_enabled: bool = False,
+    ) -> tuple[bool, str, bool]:
+        """
+        Обробка локального відео- або аудіофайлу з ПК у всіх режимах YoinkDL
+        (MP4 faststart, покадрова GPU/CPU або keyframe обрізка, GIF, ≤ 10 МБ, без звуку,
+        зміна роздільності, MP3 320/192 / M4A) з жорстким захистом оригінального файлу.
+        """
+        src_path = Path(local_src)
+        if not src_path.is_file():
+            return False, f"Локальний файл не знайдено: {local_src}", False
+
+        ffmpeg_exe = self.ffmpeg_path or find_ffmpeg()
+        if not ffmpeg_exe:
+            return False, f"Для обробки локальних файлів потрібен FFmpeg ({WINGET_FFMPEG_CMD}).", False
+
+        os.makedirs(task.output_dir, exist_ok=True)
+        self._session_output_dirs.add(task.output_dir)
+        out_dir_path = Path(task.output_dir)
+
+        info_loc, _, _, _, _ = inspect_local_media_file(
+            str(src_path), ffprobe_exe=find_ffprobe(), ffmpeg_exe=None
+        )
+        total_dur = max(0.1, float(info_loc.get("duration") or 0.0))
+        has_video = bool(info_loc.get("_local_has_video"))
+        has_audio = bool(info_loc.get("_local_has_audio"))
+        has_cover = bool(info_loc.get("_local_has_cover"))
+        v_codec = str(info_loc.get("_local_v_codec") or "").lower()
+        a_codec = str(info_loc.get("_local_a_codec") or "").lower()
+        src_height = int(info_loc.get("_local_height") or 0)
+
+        audio_only = is_audio_mode(task.mode) or not has_video
+        if not audio_only and not has_video:
+            audio_only = True
+
+        s_sec = 0.0
+        e_sec = total_dur
+        if task.clip_enabled:
+            ps = parse_timecode_to_seconds(task.clip_start)
+            pe = parse_timecode_to_seconds(task.clip_end)
+            if ps is not None and pe is not None and pe > ps:
+                s_sec = max(0.0, float(ps))
+                e_sec = min(total_dur, float(pe)) if total_dur > 0.2 else float(pe)
+                if e_sec <= s_sec:
+                    e_sec = float(pe)
+        clip_dur = max(0.1, e_sec - s_sec) if task.clip_enabled else total_dur
+
+        max_h = QUALITY_HEIGHT_MAP.get(task.quality) if not audio_only else None
+        need_scale = bool(max_h is not None and src_height > max_h)
+
+        # Визначення розширення та обов'язкового суфікса (ЗАПОБІЖНИК №2)
+        eff_aq = task.audio_quality
+        if task.mode == MODE_AUDIO_M4A:
+            eff_aq = AUDIO_Q_M4A
+
+        if audio_only:
+            out_ext = ".m4a" if eff_aq == AUDIO_Q_M4A else ".mp3"
+            suffix_parts: list[str] = []
+            if task.clip_enabled:
+                suffix_parts.append(format_clip_filename_tag(task.clip_start, task.clip_end))
+            else:
+                suffix_parts.append("_converted")
+        elif task.clip_enabled and task.clip_output_mode == CLIP_OUT_GIF:
+            out_ext = ".gif"
+            suffix_parts = [format_clip_filename_tag(task.clip_start, task.clip_end)]
+        elif task.clip_enabled and task.clip_output_mode == CLIP_OUT_10MB:
+            out_ext = ".mp4"
+            suffix_parts = [format_clip_filename_tag(task.clip_start, task.clip_end), "_10mb"]
+        else:
+            out_ext = ".mp4"
+            suffix_parts = []
+            if task.clip_enabled:
+                suffix_parts.append(format_clip_filename_tag(task.clip_start, task.clip_end))
+            if need_scale and max_h is not None:
+                suffix_parts.append(f"_{max_h}p")
+            if task.mute_audio:
+                suffix_parts.append("_muted")
+            if not suffix_parts:
+                suffix_parts.append("_converted")
+
+        suffix_tag = "".join(suffix_parts)
+        out_path = build_safe_local_output_path(
+            src_path=src_path,
+            output_dir=out_dir_path,
+            suffix_tag=suffix_tag,
+            out_ext=out_ext,
+            clean_names=task.clean_filenames,
+            allow_overwrite=task.allow_overwrite,
+        )
+        tmp_out = out_path.with_name(
+            f"{out_path.stem}.{os.getpid()}_{threading.get_ident()}.temp{out_ext}"
+        )
+
+        queued_ref = task if is_queued else None
+        prefix = "[Черга] " if is_queued else ""
+        self._post_ui(self._set_indeterminate, False)
+        self._post_ui(self._log, "─" * 56)
+        self._post_ui(self._log, f"{prefix}Локальний файл: {src_path.name} → {out_path.name}")
+        self._post_ui(self._set_status, f"Обробка локального файлу: {src_path.name}...", COLORS["text"])
+
+        rc = -1
+        err_msg = ""
+
+        try:
+            if audio_only:
+                if not has_audio and has_video:
+                    return False, "У вибраному відеофайлі відсутня аудіодоріжка.", False
+                cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
+                if task.clip_enabled:
+                    cmd.extend(["-ss", f"{s_sec:.3f}", "-i", str(src_path), "-t", f"{clip_dur:.3f}"])
+                else:
+                    cmd.extend(["-i", str(src_path)])
+
+                cmd.extend(["-map", "0:a:0"])
+                if not has_video and has_cover:
+                    cmd.extend(["-map", "0:v:0?", "-c:v", "copy"])
+                else:
+                    cmd.append("-vn")
+
+                cmd.extend(
+                    [
+                        "-map_metadata",
+                        "0",
+                        "-map_chapters",
+                        "-1",
+                        "-metadata",
+                        "TLEN=",
+                        "-metadata",
+                        "duration=",
+                    ]
+                )
+                if out_ext == ".mp3":
+                    br = "192k" if eff_aq == AUDIO_Q_MP3_192 else "320k"
+                    cmd.extend(
+                        [
+                            "-c:a",
+                            "libmp3lame",
+                            "-b:a",
+                            br,
+                            "-id3v2_version",
+                            "3",
+                            "-write_xing",
+                            "1",
+                        ]
+                    )
+                else:
+                    if a_codec == "aac" and not task.clip_enabled:
+                        cmd.extend(["-c:a", "copy"])
+                    else:
+                        cmd.extend(["-c:a", "aac", "-b:a", "256k"])
+                    cmd.extend(["-avoid_negative_ts", "make_zero", "-movflags", "+faststart"])
+
+                rc, err_msg = self._run_ffmpeg_with_progress(cmd, tmp_out, clip_dur, queued_ref)
+
+            elif task.clip_enabled and task.clip_output_mode == CLIP_OUT_GIF:
+                pre_ss = max(0.0, s_sec - 4.0)
+                post_ss = max(0.0, s_sec - pre_ss)
+                vf_gif = (
+                    "fps=15,scale=480:-1:flags=lanczos,"
+                    "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+                )
+                cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
+                if pre_ss > 0.001:
+                    cmd.extend(["-ss", f"{pre_ss:.3f}"])
+                cmd.extend(["-i", str(src_path)])
+                if post_ss > 0.001:
+                    cmd.extend(["-ss", f"{post_ss:.3f}"])
+                cmd.extend(["-t", f"{clip_dur:.3f}", "-vf", vf_gif, "-loop", "0"])
+                self._post_ui(self._log, "[GIF] Генерація палітри та конвертація у GIF (15 fps, 480p)...")
+                rc, err_msg = self._run_ffmpeg_with_progress(cmd, tmp_out, clip_dur, queued_ref)
+
+            elif task.clip_enabled and task.clip_output_mode == CLIP_OUT_10MB:
+                target_total_kbits = 9.4 * 8192.0
+                mute_eff = bool(task.mute_audio or not has_audio)
+                audio_kbps = 0 if mute_eff else (96 if clip_dur <= 180 else 64)
+                video_kbps = max(120, min(12_000, int(target_total_kbits / max(0.5, clip_dur)) - audio_kbps))
+
+                primary_enc = self._get_active_video_encoder(task.gpu_accel)
+                encoders_to_try = [primary_enc] if primary_enc == "libx264" else [primary_enc, "libx264"]
+                pre_ss = max(0.0, s_sec - 4.0)
+                post_ss = max(0.0, s_sec - pre_ss)
+
+                for idx_e, enc in enumerate(encoders_to_try):
+                    if idx_e > 0:
+                        self._post_ui(
+                            self._log,
+                            f"[Стиснення ≤ 10 МБ] Кодер {encoders_to_try[0]} не спрацював — fallback на libx264...",
+                        )
+                    cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
+                    if pre_ss > 0.001:
+                        cmd.extend(["-ss", f"{pre_ss:.3f}"])
+                    cmd.extend(["-i", str(src_path)])
+                    if post_ss > 0.001:
+                        cmd.extend(["-ss", f"{post_ss:.3f}"])
+                    cmd.extend(["-t", f"{clip_dur:.3f}", "-map", "0:v:0"])
+                    if need_scale and max_h is not None:
+                        cmd.extend(["-vf", f"scale=-2:{max_h}"])
+                    else:
+                        cmd.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
+                    cmd.extend(build_video_encoder_args(enc, video_kbps=video_kbps))
+                    if mute_eff:
+                        cmd.append("-an")
+                    else:
+                        cmd.extend(["-map", "0:a:0?", "-c:a", "aac", "-b:a", f"{audio_kbps}k"])
+                    cmd.extend(
+                        [
+                            "-map_metadata",
+                            "0",
+                            "-map_chapters",
+                            "-1",
+                            "-movflags",
+                            "+faststart",
+                        ]
+                    )
+                    rc, err_msg = self._run_ffmpeg_with_progress(cmd, tmp_out, clip_dur, queued_ref)
+                    if (
+                        rc == 0
+                        and tmp_out.is_file()
+                        and tmp_out.stat().st_size > 0
+                    ) or self.cancel_requested or self.cancel_event.is_set():
+                        break
+                    tmp_out.unlink(missing_ok=True)
+
+            else:
+                # Звичайний або обрізаний MP4 (stream copy або перекодування H.264)
+                mute_eff = bool(task.mute_audio or not has_audio)
+                can_copy_video = (
+                    v_codec in ("h264", "avc1")
+                    and not need_scale
+                    and (not task.clip_enabled or bool(task.fast_cut))
+                )
+                if can_copy_video:
+                    self._post_ui(self._log, "[FFmpeg] Кодування: stream copy (+faststart)")
+                    cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
+                    if task.clip_enabled:
+                        cmd.extend(["-ss", f"{s_sec:.3f}", "-i", str(src_path), "-t", f"{clip_dur:.3f}"])
+                    else:
+                        cmd.extend(["-i", str(src_path)])
+                    cmd.extend(["-map", "0:v:0"])
+                    if mute_eff:
+                        cmd.append("-an")
+                    else:
+                        cmd.extend(["-map", "0:a:0?"])
+                    cmd.extend(["-c:v", "copy"])
+                    if not mute_eff:
+                        if a_codec in ("aac", "mp3"):
+                            cmd.extend(["-c:a", "copy"])
+                        else:
+                            cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+                    cmd.extend(
+                        [
+                            "-map_metadata",
+                            "0",
+                            "-map_chapters",
+                            "-1",
+                            "-avoid_negative_ts",
+                            "make_zero",
+                            "-movflags",
+                            "+faststart",
+                        ]
+                    )
+                    rc, err_msg = self._run_ffmpeg_with_progress(cmd, tmp_out, clip_dur, queued_ref)
+                else:
+                    primary_enc = self._get_active_video_encoder(task.gpu_accel)
+                    encoders_to_try = [primary_enc] if primary_enc == "libx264" else [primary_enc, "libx264"]
+                    pre_ss = max(0.0, s_sec - 4.0) if task.clip_enabled else 0.0
+                    post_ss = max(0.0, s_sec - pre_ss) if task.clip_enabled else 0.0
+                    self._post_ui(
+                        self._log,
+                        f"[FFmpeg] Кодування: {primary_enc} (точна обробка H.264 +faststart)",
+                    )
+                    for idx_e, enc in enumerate(encoders_to_try):
+                        if idx_e > 0:
+                            self._post_ui(
+                                self._log,
+                                f"[FFmpeg] Кодер {encoders_to_try[0]} не спрацював — перехід на CPU (libx264)...",
+                            )
+                        cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
+                        if task.clip_enabled and pre_ss > 0.001:
+                            cmd.extend(["-ss", f"{pre_ss:.3f}"])
+                        cmd.extend(["-i", str(src_path)])
+                        if task.clip_enabled and post_ss > 0.001:
+                            cmd.extend(["-ss", f"{post_ss:.3f}"])
+                        if task.clip_enabled:
+                            cmd.extend(["-t", f"{clip_dur:.3f}"])
+                        cmd.extend(["-map", "0:v:0"])
+                        if need_scale and max_h is not None:
+                            cmd.extend(["-vf", f"scale=-2:{max_h}"])
+                        else:
+                            cmd.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
+                        cmd.extend(build_video_encoder_args(enc, video_kbps=None))
+                        if mute_eff:
+                            cmd.append("-an")
+                        else:
+                            cmd.extend(["-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k"])
+                        cmd.extend(
+                            [
+                                "-map_metadata",
+                                "0",
+                                "-map_chapters",
+                                "-1",
+                                "-movflags",
+                                "+faststart",
+                            ]
+                        )
+                        rc, err_msg = self._run_ffmpeg_with_progress(cmd, tmp_out, clip_dur, queued_ref)
+                        if (
+                            rc == 0
+                            and tmp_out.is_file()
+                            and tmp_out.stat().st_size > 0
+                        ) or self.cancel_requested or self.cancel_event.is_set():
+                            break
+                        tmp_out.unlink(missing_ok=True)
+
+            if self.cancel_requested or self.cancel_event.is_set():
+                tmp_out.unlink(missing_ok=True)
+                return False, "Скасовано. Недописаний вихідний файл видалено.", False
+
+            if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+                safe_atomic_replace(tmp_out, out_path)
+                final_str = str(out_path)
+                self._post_ui(self._enable_post_download_file_buttons, final_str)
+                if auto_copy_enabled:
+                    copy_file_to_clipboard_cf_hdrop(final_str)
+                    self._post_ui(
+                        self._log,
+                        f"📋 Автокопіювання: «{out_path.name}» у буфері обміну",
+                    )
+                fmt_badge = f"Локальний · {self._format_task_badge(task)}"
+                self._post_ui(
+                    self._add_to_history,
+                    out_path.stem,
+                    str(src_path),
+                    fmt_badge,
+                    final_str,
+                )
+                out_mb = out_path.stat().st_size / (1024 * 1024)
+                self._post_ui(
+                    self._log,
+                    f"✓ Збережено: {out_path.name} ({out_mb:.2f} МБ) · оригінал недоторканий",
+                )
+                return True, f"Локальний файл оброблено: {out_path.name}", False
+
+            tmp_out.unlink(missing_ok=True)
+            short_err = format_log_tail(err_msg or f"FFmpeg код {rc}", 2)
+            self._debug_log("LOCAL_ERR", f"FFmpeg code={rc}, src={src_path}: {err_msg}")
+            return False, f"Помилка обробки локального файлу: {short_err}", False
+        finally:
+            if tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
+
+    def _execute_gallery_task(
+        self,
+        task: QueueItem,
+        is_queued: bool,
+        auto_copy_enabled: bool = False,
+    ) -> tuple[bool, str, bool]:
+        """Завантаження фото-галерей та зображень через gallery-dl.exe (з автозавантаженням бінарника при потребі)."""
+        if self.cancel_requested or self.cancel_event.is_set():
+            return False, "Скасовано.", False
+
+        os.makedirs(task.output_dir, exist_ok=True)
+        self._session_output_dirs.add(task.output_dir)
+
+        prefix = "[Черга] " if is_queued else ""
+        self._post_ui(self._set_indeterminate, True)
+        self._post_ui(self._log, "─" * 56)
+        self._post_ui(self._log, f"{prefix}Фото / галерея (gallery-dl): {task.url}")
+        range_note = "без ліміту (плейлист)" if task.allow_playlist else "ліміт 1–50 зображень"
+        self._post_ui(self._log, f"[gallery-dl] Режим: {range_note}")
+
+        try:
+            gdl_exe = ensure_gallery_dl_exe(
+                progress_cb=lambda s: self._post_ui(self._set_status, s, COLORS["text"]),
+                cancel_check=lambda: self.cancel_requested or self.cancel_event.is_set(),
+            )
+        except InterruptedError:
+            return False, "Скасовано.", False
+        except Exception as exc:
+            self._debug_log("GALLERY_ERR", f"Не вдалося підготувати gallery-dl.exe: {exc}")
+            return False, f"Не вдалося завантажити gallery-dl.exe: {exc}", False
+
+        tmp_gal_dir = Path(tempfile.mkdtemp(prefix=f"yoinkdl_gal_{os.getpid()}_"))
+        cmd = build_gallery_dl_command(
+            gdl_exe,
+            task.url,
+            tmp_gal_dir,
+            allow_playlist=task.allow_playlist,
+            cookies_browser=task.cookies_browser,
+            cookies_file=task.cookies_file,
+        )
+
+        proc: subprocess.Popen | None = None
+        err_tail: deque[str] = deque(maxlen=12)
+        dl_count = 0
+        try:
+            self._post_ui(self._set_status, "Завантаження зображень через gallery-dl...", COLORS["text"])
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=make_utf8_env(),
+                creationflags=CREATE_NO_WINDOW,
+            )
+            self._register_proc(proc)
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if self.cancel_requested or self.cancel_event.is_set():
+                    kill_process_tree(proc, non_blocking=False)
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                err_tail.append(line)
+                if str(tmp_gal_dir) in line or line.startswith("#"):
+                    dl_count += 1
+                    self._post_ui(
+                        self._set_status,
+                        f"Завантажено зображень: {dl_count}...",
+                        COLORS["text"],
+                    )
+                self._post_ui(self._log, f"[gallery-dl] {line}")
+
+            if self.cancel_requested or self.cancel_event.is_set():
+                kill_process_tree(proc, non_blocking=False)
+                return False, "Скасовано. Тимчасові файли галереї видалено.", False
+
+            rc = int(proc.wait() or 0)
+            gal_folder_name = derive_gallery_folder_name(
+                task.url,
+                preferred_title=task.title,
+                clean_names=task.clean_filenames,
+            )
+            moved_files, created_subdir = organize_downloaded_gallery_files(
+                tmp_gal_dir,
+                Path(task.output_dir),
+                gal_folder_name,
+                clean_names=task.clean_filenames,
+                allow_overwrite=task.allow_overwrite,
+            )
+
+            if not moved_files:
+                tail_str = format_log_tail(err_tail, 2) or f"код {rc}"
+                self._debug_log("GALLERY_ERR", f"0 файлів (rc={rc}, url={task.url}): {tail_str}")
+                return False, f"Не вдалося завантажити зображення ({tail_str}).", False
+
+            primary_file = str(moved_files[0])
+            self._post_ui(self._enable_post_download_file_buttons, primary_file)
+
+            if len(moved_files) == 1:
+                if auto_copy_enabled:
+                    copy_file_to_clipboard_cf_hdrop(primary_file)
+                    self._post_ui(
+                        self._log,
+                        f"📋 Автокопіювання: «{moved_files[0].name}» у буфері обміну",
+                    )
+                self._post_ui(
+                    self._add_to_history,
+                    moved_files[0].stem,
+                    task.url,
+                    "🖼 Зображення",
+                    primary_file,
+                )
+                self._post_ui(self._log, f"✓ Збережено зображення: {moved_files[0].name}")
+                return True, f"Зображення збережено: {moved_files[0].name}", False
+
+            assert created_subdir is not None
+            self._post_ui(
+                self._add_to_history,
+                f"{created_subdir.name} ({len(moved_files)} фото)",
+                task.url,
+                f"🖼 Галерея ({len(moved_files)})",
+                primary_file,
+            )
+            self._post_ui(
+                self._log,
+                f"✓ Збережено {len(moved_files)} фото в підпапку: {created_subdir}",
+            )
+            return True, f"Галерею збережено ({len(moved_files)} фото) у папку «{created_subdir.name}»!", False
+        except Exception as exc:
+            if proc is not None and proc.poll() is None:
+                kill_process_tree(proc, non_blocking=False)
+            self._debug_log("GALLERY_ERR", f"Виняток gallery-dl ({task.url}): {exc}")
+            return False, f"Помилка завантаження галереї: {exc}", False
+        finally:
+            if proc is not None:
+                self._unregister_proc(proc)
+            shutil.rmtree(tmp_gal_dir, ignore_errors=True)
+
     def _execute_single_task(
         self,
         ytdlp_exe: Path,
@@ -11029,8 +12462,22 @@ class YoinkDLApp(ctk.CTk):
         if self.cancel_requested or self.cancel_event.is_set():
             return False, "Скасовано.", False
 
+        local_src = normalize_local_media_path(task.url)
+        if local_src is not None:
+            return self._execute_local_media_task(
+                local_src,
+                task,
+                is_queued=is_queued,
+                auto_copy_enabled=auto_copy_enabled,
+            )
+
         if is_suno_url(task.url):
             return self._execute_suno_task(
+                task, is_queued=is_queued, auto_copy_enabled=auto_copy_enabled
+            )
+
+        if is_direct_gallery_url(task.url):
+            return self._execute_gallery_task(
                 task, is_queued=is_queued, auto_copy_enabled=auto_copy_enabled
             )
 
@@ -11381,6 +12828,15 @@ class YoinkDLApp(ctk.CTk):
             return False, CHROME_COOKIE_LOCK_HINT, False
 
         err_combined = "\n".join(recent_output)
+        if should_fallback_to_gallery_dl(err_combined, task.url):
+            self._post_ui(
+                self._log,
+                "🖼 yt-dlp не знайшов відеопотоку — перехід на завантаження зображень через gallery-dl.exe...",
+            )
+            return self._execute_gallery_task(
+                task, is_queued=is_queued, auto_copy_enabled=auto_copy_enabled
+            )
+
         msg = (
             humanize_ytdlp_error(err_combined, url=task.url)
             if (last_error_line or recent_output)
@@ -12371,10 +13827,10 @@ class YoinkDLApp(ctk.CTk):
         ).pack(anchor="w", pady=(2, 0))
 
         desc_txt = (
-            "Портативний завантажувач відео та аудіо для Windows із підтримкою YouTube, "
-            "TikTok, Suno та понад 1000 інших сайтів. Підтримує покадрову обрізку кліпів "
-            "на візуальному таймлайні, швидке прев'ю (ffplay), апаратне GPU-прискорення, "
-            "роботу в системному треї та автономний плагін для браузерів."
+            "Портативний завантажувач та медіаінструмент для Windows із підтримкою YouTube, "
+            "TikTok, Suno, фото-галерей (gallery-dl), понад 1000 сайтів і локальних медіафайлів з ПК. "
+            "Підтримує покадрову обрізку на таймлайні, GIF, стиснення ≤ 10 МБ, прев'ю (ffplay), "
+            "GPU-прискорення, роботу в треї та автономний плагін для браузерів."
         )
         ctk.CTkLabel(
             card,
@@ -12398,7 +13854,7 @@ class YoinkDLApp(ctk.CTk):
         note_txt = (
             "Програма є некомерційною та створена для особистого використання.\n"
             "Працює повністю локально без телеметрії, реклами чи сторонніх серверів "
-            "на базі відкритих інструментів: yt-dlp, FFmpeg, Deno та CustomTkinter."
+            "на базі відкритих інструментів: yt-dlp, gallery-dl, FFmpeg, Deno та CustomTkinter."
         )
         ctk.CTkLabel(
             note_box,

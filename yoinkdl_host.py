@@ -1,5 +1,5 @@
 """
-YoinkDL v8.3 — Легкий автономний Native Messaging Host (com.yoinkdl.host) для Chrome / Opera / Opera GX / Edge.
+YoinkDL v9.0 — Легкий автономний Native Messaging Host (com.yoinkdl.host) для Chrome / Opera / Opera GX / Edge.
 ВАЖЛИВО: Використовує ВИКЛЮЧНО стандартну бібліотеку Python (без імпорту tkinter / customtkinter / PIL),
 щоб холодний старт займав < 0.1 с і працював без запуску GUI YoinkDL.exe.
 """
@@ -33,7 +33,7 @@ if sys.platform == "win32":
     import msvcrt
 
 APP_NAME = "YoinkDL"
-APP_VERSION = "8.3"
+APP_VERSION = "9.0"
 NATIVE_HOST_NAME = "com.yoinkdl.host"
 MAX_HISTORY_ITEMS = 15
 
@@ -149,6 +149,75 @@ def find_ytdlp_exe() -> Path | None:
         return local_exe
     in_path = shutil.which("yt-dlp")
     return Path(in_path) if in_path else None
+
+
+def find_gallery_dl_exe() -> Path | None:
+    local_exe = get_app_dir() / "gallery-dl.exe"
+    if local_exe.is_file():
+        return local_exe
+    in_path = shutil.which("gallery-dl")
+    return Path(in_path) if in_path else None
+
+
+def ensure_gallery_dl_exe_light(cancel_event: threading.Event | None = None) -> Path:
+    found = find_gallery_dl_exe()
+    if found is not None:
+        return found
+    target = get_app_dir() / "gallery-dl.exe"
+    part = get_app_dir() / f"gallery-dl.{os.getpid()}.part"
+    dl_url = "https://github.com/gdl-org/builds/releases/latest/download/gallery-dl_windows.exe"
+    try:
+        req = urllib.request.Request(dl_url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            with part.open("wb") as out_f:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Скасовано")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+        if not part.is_file() or part.stat().st_size < 512_000:
+            raise RuntimeError("Неповний файл gallery-dl.exe")
+        with part.open("rb") as fh:
+            if fh.read(2) != b"MZ":
+                raise RuntimeError("Некоректний PE-файл gallery-dl.exe")
+        safe_atomic_replace(part, target)
+        return target
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
+
+
+def is_direct_gallery_url(url: str) -> bool:
+    s = str(url or "").strip().lower()
+    if not s.startswith(("http://", "https://")):
+        return False
+    if any(dom in s for dom in ("youtube.com/", "youtu.be/", "music.youtube.com/", "suno.com/", "suno.ai/")):
+        return False
+    if re.search(r"tiktok\.com/(?:@[^/?#\s]+/)?photo/\d+", s):
+        return True
+    if "reddit.com/gallery/" in s:
+        return True
+    if re.search(r"imgur\.com/(?:a|gallery)/[a-z0-9]+", s):
+        return True
+    if "pixiv.net/" in s and "/artworks/" in s:
+        return True
+    return False
+
+
+def should_fallback_to_gallery_dl(err_text: str, url: str) -> bool:
+    s = str(url or "").strip().lower()
+    if not s.startswith(("http://", "https://")):
+        return False
+    if any(dom in s for dom in ("youtube.com/", "youtu.be/", "music.youtube.com/", "suno.com/", "suno.ai/")):
+        return False
+    low_err = str(err_text or "").lower()
+    if any(m in low_err for m in ("no video formats found", "there is no video", "there's no video")):
+        return True
+    if "unsupported url" in low_err and "tiktok.com/" not in s:
+        return True
+    return False
 
 
 def find_ffmpeg() -> str | None:
@@ -1210,6 +1279,158 @@ class StandaloneDownloadManager:
             local_src.unlink(missing_ok=True)
             tmp_out.unlink(missing_ok=True)
 
+    def _run_gallery_dl_download(
+        self,
+        req_id: str,
+        url: str,
+        cfg: dict[str, Any],
+        output_dir: str,
+    ) -> tuple[bool, str, str, str, bool]:
+        allow_overwrite = bool(cfg.get("overwrite", False))
+        clean_names = bool(cfg.get("clean_filenames", False))
+        c_file = str(cfg.get("cookies_file") or "").strip()
+        c_browser = str(cfg.get("cookies_browser") or COOKIES_NONE).strip()
+
+        send_nm_message(
+            {
+                "type": "progress",
+                "id": req_id,
+                "percent": 10.0,
+                "speed": "",
+                "eta": "",
+                "status": "Завантаження фото / галереї...",
+            }
+        )
+        try:
+            gdl_exe = ensure_gallery_dl_exe_light(self.cancel_event)
+        except Exception as exc:
+            return False, f"Не вдалося підготувати gallery-dl.exe: {exc}", "", "", False
+
+        tmp_gal = Path(tempfile.mkdtemp(prefix=f"yoinkdl_hgal_{os.getpid()}_"))
+        cmd = [str(gdl_exe), "--no-colors", "-D", str(tmp_gal), "--range", "1-50"]
+        if c_file and os.path.isfile(c_file):
+            cmd.extend(["--cookies", c_file])
+        elif c_browser and c_browser != COOKIES_NONE:
+            cmd.extend(["--cookies-from-browser", c_browser.lower()])
+        cmd.append(url)
+
+        proc: subprocess.Popen | None = None
+        tail: deque[str] = deque(maxlen=10)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=make_utf8_env(),
+                creationflags=CREATE_NO_WINDOW,
+            )
+            self.register_proc(proc)
+            assert proc.stdout is not None
+            cnt = 0
+            for raw_ln in proc.stdout:
+                if self.cancel_event.is_set():
+                    kill_process_tree(proc)
+                    break
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                tail.append(ln)
+                if str(tmp_gal) in ln or ln.startswith("#"):
+                    cnt += 1
+                    send_nm_message(
+                        {
+                            "type": "progress",
+                            "id": req_id,
+                            "percent": min(95.0, 15.0 + cnt * 8.0),
+                            "speed": "",
+                            "eta": "",
+                            "status": f"Завантажено зображень: {cnt}...",
+                        }
+                    )
+
+            if self.cancel_event.is_set():
+                kill_process_tree(proc)
+                return False, "Скасовано.", "", "", False
+
+            proc.wait()
+            found: list[tuple[float, str, Path]] = []
+            for p in tmp_gal.rglob("*"):
+                if p.is_file() and not p.name.lower().endswith((".part", ".temp", ".tmp")) and p.stat().st_size > 0:
+                    found.append((p.stat().st_mtime, p.name, p))
+            if not found:
+                return False, "Не вдалося завантажити зображення.", "", "", False
+
+            found.sort(key=lambda x: (x[0], x[1]))
+            src_list = [x[2] for x in found]
+            out_p = Path(output_dir)
+            out_p.mkdir(parents=True, exist_ok=True)
+
+            m_tt = re.search(r"tiktok\.com/@([^/?#\s]+)/(?:photo|video)/(\d+)", url, re.IGNORECASE)
+            m_rd = re.search(r"reddit\.com/gallery/([A-Za-z0-9_]+)", url, re.IGNORECASE)
+            if m_tt:
+                gal_name = f"TikTok_{m_tt.group(1)}_{m_tt.group(2)}" if m_tt.group(1) != "_" else f"TikTok_photo_{m_tt.group(2)}"
+            elif m_rd:
+                gal_name = f"Reddit_gallery_{m_rd.group(1)}"
+            else:
+                gal_name = "Gallery_images"
+            gal_name = clean_title_string(gal_name) if clean_names else re.sub(r'[<>:"/\\|?*]', "_", gal_name).strip(" .")
+            gal_name = (gal_name[:100] if gal_name else "Gallery").strip(" .")
+
+            def _dest_file(folder: Path, orig: Path) -> Path:
+                ext = orig.suffix or ".jpg"
+                st_name = clean_title_string(orig.stem) if clean_names else re.sub(r'[<>:"/\\|?*]', "_", orig.stem).strip(" .")
+                st_name = (st_name[:125] if st_name else "image").strip(" .")
+                cand = folder / f"{st_name}{ext}"
+                if allow_overwrite or not cand.exists():
+                    return cand
+                idx = 1
+                while True:
+                    alt = folder / f"{st_name}_{idx}{ext}"
+                    if not alt.exists():
+                        return alt
+                    idx += 1
+
+            if len(src_list) == 1:
+                dst = _dest_file(out_p, src_list[0])
+                if dst.exists() and allow_overwrite:
+                    dst.unlink(missing_ok=True)
+                shutil.move(str(src_list[0]), str(dst))
+                return True, f"Зображення збережено: {dst.name}", str(dst), dst.stem, False
+
+            sub = out_p / gal_name
+            if sub.exists() and not allow_overwrite and any(sub.iterdir()):
+                idx_s = 1
+                while True:
+                    alt_s = out_p / f"{gal_name}_{idx_s}"
+                    if not alt_s.exists():
+                        sub = alt_s
+                        break
+                    idx_s += 1
+            sub.mkdir(parents=True, exist_ok=True)
+            moved: list[Path] = []
+            for idx_i, sf in enumerate(src_list, start=1):
+                dst_i = _dest_file(sub, sf)
+                if dst_i in moved:
+                    dst_i = sub / f"{dst_i.stem}_{idx_i:02d}{dst_i.suffix}"
+                elif dst_i.exists() and allow_overwrite:
+                    dst_i.unlink(missing_ok=True)
+                shutil.move(str(sf), str(dst_i))
+                moved.append(dst_i)
+            return True, f"Галерею збережено ({len(moved)} фото)!", str(moved[0]), f"{sub.name} ({len(moved)} фото)", False
+        except Exception as exc:
+            if proc is not None and proc.poll() is None:
+                kill_process_tree(proc)
+            return False, f"Помилка gallery-dl: {exc}", "", "", False
+        finally:
+            if proc is not None:
+                self.unregister_proc(proc)
+            shutil.rmtree(tmp_gal, ignore_errors=True)
+
     def _run_ytdlp_download(
         self,
         req_id: str,
@@ -1220,6 +1441,9 @@ class StandaloneDownloadManager:
         pre_files: set[str],
         start_time: float,
     ) -> tuple[bool, str, str, str, bool]:
+        if is_direct_gallery_url(url):
+            return self._run_gallery_dl_download(req_id, url, cfg, output_dir)
+
         ytdlp_exe = find_ytdlp_exe()
         if ytdlp_exe is None:
             return False, "Не знайдено yt-dlp.exe поруч із YoinkDL.", "", "", False
@@ -1469,7 +1693,10 @@ class StandaloneDownloadManager:
                 )
                 return True, msg, final_file, detected_title or Path(final_file).stem, already_downloaded
 
-        err_txt = humanize_error_light("\n".join(recent_lines))
+        raw_err = "\n".join(recent_lines)
+        if should_fallback_to_gallery_dl(raw_err, url):
+            return self._run_gallery_dl_download(req_id, url, cfg, output_dir)
+        err_txt = humanize_error_light(raw_err)
         return False, err_txt, "", detected_title, False
 
     def _ensure_mp4_faststart(self, mp4_file: str, ffmpeg_exe: str) -> None:

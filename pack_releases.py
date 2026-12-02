@@ -5,6 +5,7 @@ Dual release archive packager for YoinkDL (YoinkDL_Portable.zip + YoinkDL_Update
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import sys
 import zipfile
 
@@ -33,6 +34,7 @@ HEAVY_EXTERNAL_BINS: frozenset[str] = frozenset(
         "ffplay.exe",
         "deno.exe",
         "yt-dlp.exe",
+        "gallery-dl.exe",
     }
 )
 
@@ -116,11 +118,26 @@ def build_update_zip(dist_dir: Path = DIST_DIR, out_zip: Path = UPDATE_ZIP) -> t
     return count, size_mb
 
 
+def sync_dist_static_assets(workspace: Path = WORKSPACE, dist_dir: Path = DIST_DIR) -> None:
+    src_ext = workspace / "browser_extension"
+    dst_ext = dist_dir / "browser_extension"
+    if src_ext.is_dir():
+        if dst_ext.exists():
+            shutil.rmtree(dst_ext)
+        shutil.copytree(src_ext, dst_ext)
+    guide_name = "ЯК_ВСТАНОВИТИ_ПЛАГІН.txt"
+    src_guide = workspace / guide_name
+    if src_guide.is_file():
+        shutil.copy2(src_guide, dist_dir / guide_name)
+
+
 def main() -> int:
     sys.stdout.reconfigure(line_buffering=True)
     if not (DIST_DIR / "YoinkDL.exe").is_file():
         print(f"ERROR: {DIST_DIR / 'YoinkDL.exe'} not found. Build YoinkDL.spec first.", file=sys.stderr)
         return 1
+
+    sync_dist_static_assets()
 
     print("Packing YoinkDL_Update.zip (lightweight update archive)...")
     upd_files, upd_mb = build_update_zip()
