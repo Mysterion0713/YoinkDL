@@ -57,7 +57,7 @@ except ImportError:
 
 
 APP_NAME = "YoinkDL"
-APP_VERSION = "9.0"
+APP_VERSION = "9.1"
 GITHUB_REPO = "Mysterion0713/YoinkDL"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"

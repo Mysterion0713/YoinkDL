@@ -20,7 +20,7 @@ for %%F in (yt-dlp.exe gallery-dl.exe ffmpeg.exe ffprobe.exe ffplay.exe deno.exe
     if exist "%~dp0dist\YoinkDL\%%F" move /Y "%~dp0dist\YoinkDL\%%F" "%~dp0_portable_bins\%%F" >nul
 )
 
-echo Building YoinkDL v9.0 (YoinkDL.exe + yoinkdl_host.exe) from YoinkDL.spec...
+echo Building YoinkDL v9.1 (YoinkDL.exe + yoinkdl_host.exe) from YoinkDL.spec...
 "%PY%" -m PyInstaller --noconfirm --clean YoinkDL.spec
 set "BUILD_ERR=%errorlevel%"
 
