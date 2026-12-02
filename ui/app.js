@@ -366,13 +366,27 @@
     updateClipDurationBadge();
   }
 
+  function formatPreciseDuration(sec) {
+    const clamped = Math.max(0, Number(sec) || 0);
+    const totalTenths = Math.round(clamped * 10);
+    const tenths = totalTenths % 10;
+    const totalSec = Math.floor(totalTenths / 10);
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (h > 0) {
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${tenths}`;
+    }
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${tenths}`;
+  }
+
   function updateClipDurationBadge() {
     const s = parseTimecode($("clipStartInput").value);
     const e = parseTimecode($("clipEndInput").value);
     const badge = $("clipDurationBadge");
     if (s !== null && e !== null && e > s) {
       const diff = e - s;
-      badge.textContent = `Тривалість: ${diff.toFixed(1)} с (${formatShortTime(diff)})`;
+      badge.textContent = `Тривалість: ${formatPreciseDuration(diff)}`;
     } else {
       badge.textContent = "Тривалість: —";
     }
@@ -985,6 +999,10 @@
         $("activeFrameEmpty").classList.remove("hidden");
         $("activeFrameCaption").textContent = "Активний кадр";
 
+        if ($("clipCheck").checked && state.previewDuration > 0 && state.hasVideoStream && !state.isGallery && !isAudioMode()) {
+          timeline._requestActiveFrame("playhead", true);
+        }
+
         updateDownloadButtonUI();
         scheduleSizeEstimate();
         break;
@@ -1386,6 +1404,9 @@
       if (on && state.previewDuration > 0) {
         timeline.render();
         scheduleSizeEstimate();
+        if (state.hasVideoStream && !state.isGallery && !isAudioMode() && $("activeFrameImg").classList.contains("hidden")) {
+          timeline._requestActiveFrame("playhead", true);
+        }
       }
     });
 

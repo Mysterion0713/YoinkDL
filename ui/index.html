@@ -111,7 +111,7 @@
               autocomplete="off"
               spellcheck="false"
             >
-            <button id="clearUrlBtn" class="input-clear-btn hidden" title="Очистити поле" aria-label="Очистити поле">✕</button>
+            <button id="clearUrlBtn" type="button" class="input-clear-btn hidden" title="Очистити поле" aria-label="Очистити поле">✕</button>
           </div>
           <button id="pasteBtn" class="btn btn-secondary" title="Вставити посилання з буфера обміну">
             <span>📋</span>
@@ -182,26 +182,38 @@
         </div>
 
         <div class="options-checks-row">
-          <label class="check-item">
-            <input type="checkbox" id="overwriteCheck">
-            <span class="check-box"></span>
-            <span>Перезаписувати існуючі</span>
-          </label>
-          <label class="check-item" id="playlistCheckWrap">
-            <input type="checkbox" id="playlistCheck">
-            <span class="check-box"></span>
-            <span>Весь плейлист</span>
-          </label>
-          <label class="check-item">
-            <input type="checkbox" id="clipCheck">
-            <span class="check-box"></span>
-            <span>Завантажити фрагмент</span>
-          </label>
-          <label class="check-item" id="muteCheckWrap">
-            <input type="checkbox" id="muteCheck">
-            <span class="check-box"></span>
-            <span>🔇 Без звуку</span>
-          </label>
+          <div class="check-with-help">
+            <label class="check-item">
+              <input type="checkbox" id="overwriteCheck">
+              <span class="check-box"></span>
+              <span>Перезаписувати існуючі</span>
+            </label>
+            <button type="button" class="help-dot" data-tip="Перезаписує файл, якщо в папці збереження вже є файл із такою самою назвою (інакше створюється новий або пропускається).">?</button>
+          </div>
+          <div class="check-with-help" id="playlistCheckWrap">
+            <label class="check-item">
+              <input type="checkbox" id="playlistCheck">
+              <span class="check-box"></span>
+              <span>Весь плейлист</span>
+            </label>
+            <button type="button" class="help-dot" data-tip="Завантажує всі елементи плейлиста або фото-галереї без обмеження (інакше завантажується лише поточне відео чи до 50 фото).">?</button>
+          </div>
+          <div class="check-with-help">
+            <label class="check-item">
+              <input type="checkbox" id="clipCheck">
+              <span class="check-box"></span>
+              <span>Завантажити фрагмент</span>
+            </label>
+            <button type="button" class="help-dot" data-tip="Відкриває візуальний таймлайн для точної обрізки відео чи аудіо, створення GIF або стиснення кліпу до 10 МБ.">?</button>
+          </div>
+          <div class="check-with-help" id="muteCheckWrap">
+            <label class="check-item">
+              <input type="checkbox" id="muteCheck">
+              <span class="check-box"></span>
+              <span>🔇 Без звуку</span>
+            </label>
+            <button type="button" class="help-dot" data-tip="Зберігає відео без звукової доріжки (зручно для коротких кліпів, шпалер або меншого розміру файлу).">?</button>
+          </div>
 
           <button id="advancedToggleBtn" type="button" class="btn btn-ghost btn-sm advanced-toggle-btn">
             <span id="advancedToggleLabel">Додатково ▾</span>
@@ -418,13 +430,13 @@
       <section class="card actions-card">
         <div class="output-row">
           <label for="outputDirInput" class="inline-label">Папка:</label>
-          <input id="outputDirInput" type="text" class="text-input flex-1" spellcheck="false">
-          <button id="pickDirBtn" type="button" class="btn btn-secondary btn-sm">Обрати...</button>
-          <button id="openDirBtn" type="button" class="btn btn-ghost btn-sm" title="Відкрити папку завантажень">Відкрити</button>
+          <input id="outputDirInput" type="text" class="text-input output-dir-input flex-1" spellcheck="false">
+          <button id="pickDirBtn" type="button" class="btn btn-secondary btn-out">Обрати...</button>
+          <button id="openDirBtn" type="button" class="btn btn-secondary btn-out" title="Відкрити папку завантажень">Відкрити</button>
           <div class="divider-v"></div>
-          <button id="revealFileBtn" type="button" class="btn btn-ghost btn-sm" disabled title="Показати останній файл у Провіднику">Показати файл</button>
-          <button id="copyFileBtn" type="button" class="btn btn-ghost btn-sm" disabled title="Скопіювати останній файл у буфер обміну">📋 Копіювати</button>
-          <button id="telegramBtn" type="button" class="btn btn-telegram btn-sm" disabled title="Скопіювати файл і відкрити Telegram (Ctrl+V)">
+          <button id="revealFileBtn" type="button" class="btn btn-secondary btn-out" disabled title="Показати останній файл у Провіднику">Показати файл</button>
+          <button id="copyFileBtn" type="button" class="btn btn-secondary btn-out" disabled title="Скопіювати останній файл у буфер обміну">📋 Копіювати</button>
+          <button id="telegramBtn" type="button" class="btn btn-telegram btn-out" disabled title="Скопіювати файл і відкрити Telegram (Ctrl+V)">
             <svg class="tg-icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M21.94 4.66a1.25 1.25 0 0 0-1.45-.23L2.68 11.4a1.25 1.25 0 0 0 .08 2.34l4.53 1.48 1.72 5.26a1.1 1.1 0 0 0 1.82.45l2.63-2.54 4.46 3.29a1.25 1.25 0 0 0 1.96-.76l2.63-14.95a1.25 1.25 0 0 0-.57-1.31ZM9.45 14.92l8.93-6.64-6.98 8.03-.42 2.86-1.26-3.84-.27-.41Z"/>
             </svg>
@@ -511,6 +523,9 @@
           <span class="meta-chip">FFmpeg / FFplay</span>
           <span class="meta-chip">gallery-dl</span>
         </div>
+        <div class="about-notice-box">
+          Програма є некомерційною та створена для особистого використання. Працює повністю локально без телеметрії, реклами чи сторонніх серверів.
+        </div>
         <div id="aboutUpdateStatus" class="update-check-box hidden"></div>
       </div>
       <div class="modal-footer">
@@ -535,9 +550,9 @@
         </div>
 
         <div class="modal-steps">
-          <div class="step-item"><span class="step-num">1</span> Натисніть <strong>«Зареєструвати Native Host»</strong> — це пропише міст у реєстрі поточного користувача (HKCU, без прав адміна).</div>
-          <div class="step-item"><span class="step-num">2</span> Відкрийте сторінку розширень браузера, увімкніть <strong>«Режим розробника»</strong> і натисніть <strong>«Завантажити розпаковане»</strong>.</div>
-          <div class="step-item"><span class="step-num">3</span> Оберіть папку <code>browser_extension</code> поруч із <code>YoinkDL.exe</code>.</div>
+          <div class="step-item"><span class="step-num">1</span><span class="step-text">Натисніть <strong>«Зареєструвати Native Host»</strong> — це пропише міст у реєстрі поточного користувача (HKCU, без прав адміна).</span></div>
+          <div class="step-item"><span class="step-num">2</span><span class="step-text">Відкрийте сторінку розширень браузера, увімкніть <strong>«Режим розробника»</strong> і натисніть <strong>«Завантажити розпаковане»</strong>.</span></div>
+          <div class="step-item"><span class="step-num">3</span><span class="step-text">Оберіть папку <code>browser_extension</code> поруч із <code>YoinkDL.exe</code>.</span></div>
         </div>
 
         <div class="plugin-quick-row">
