@@ -1,9 +1,10 @@
-// YoinkDL v8.1 — Popup UI (підтримка стрічки TikTok, відправки в Telegram та автоскидання старих помилок)
+// YoinkDL v11.2 — Popup UI (підтримка стрічки TikTok, кеш-режиму, відправки в Telegram та автоскидання старих помилок)
 
 const urlInput = document.getElementById("urlInput");
 const tiktokBadge = document.getElementById("tiktokBadge");
 const pasteBtn = document.getElementById("pasteBtn");
 const segBtns = Array.from(document.querySelectorAll(".seg-btn"));
+const cacheModeToggle = document.getElementById("cacheModeToggle");
 const downloadNowBtn = document.getElementById("downloadNowBtn");
 const downloadTelegramBtn = document.getElementById("downloadTelegramBtn");
 const queueBtn = document.getElementById("queueBtn");
@@ -18,9 +19,12 @@ const resultActionsRow = document.getElementById("resultActionsRow");
 const revealBtn = document.getElementById("revealBtn");
 const copyFileBtn = document.getElementById("copyFileBtn");
 const sendTelegramBtn = document.getElementById("sendTelegramBtn");
+const saveToFolderBtn = document.getElementById("saveToFolderBtn");
 
 let currentFormat = "video";
+let cacheModeEnabled = false;
 let lastFilepath = "";
+let lastInCache = false;
 let lastRenderedStatus = "idle";
 
 function setFormatUI(fmt) {
@@ -34,6 +38,13 @@ for (const btn of segBtns) {
   btn.addEventListener("click", () => {
     setFormatUI(btn.dataset.fmt);
     chrome.storage.local.set({ yoinkFormat: currentFormat });
+  });
+}
+
+if (cacheModeToggle) {
+  cacheModeToggle.addEventListener("change", () => {
+    cacheModeEnabled = Boolean(cacheModeToggle.checked);
+    chrome.storage.local.set({ yoinkToCache: cacheModeEnabled });
   });
 }
 
@@ -90,17 +101,25 @@ function renderState(st) {
   statsText.textContent = statsParts.join(" · ");
 
   lastFilepath = st.filepath || "";
+  lastInCache = Boolean(st.in_cache);
   const showCancel = isDl;
   const showResults = !isDl && st.status === "done" && Boolean(lastFilepath);
 
   cancelRow.classList.toggle("hidden", !showCancel);
   resultActionsRow.classList.toggle("hidden", !showResults);
+  if (saveToFolderBtn) {
+    saveToFolderBtn.classList.toggle("hidden", !(showResults && lastInCache));
+  }
 }
 
 async function initPopup() {
-  const saved = await chrome.storage.local.get("yoinkFormat");
+  const saved = await chrome.storage.local.get(["yoinkFormat", "yoinkToCache"]);
   if (saved && saved.yoinkFormat) {
     setFormatUI(saved.yoinkFormat);
+  }
+  cacheModeEnabled = Boolean(saved && saved.yoinkToCache);
+  if (cacheModeToggle) {
+    cacheModeToggle.checked = cacheModeEnabled;
   }
 
   // 1. Визначаємо URL активної вкладки (а для стрічки tiktok.com/ — точний URL активного відео в DOM)
@@ -163,7 +182,13 @@ function triggerDownload(autoSendTelegram) {
     return;
   }
   chrome.runtime.sendMessage(
-    { action: "download_now", url, format: currentFormat, autoSendTelegram },
+    {
+      action: "download_now",
+      url,
+      format: currentFormat,
+      autoSendTelegram,
+      to_cache: Boolean(cacheModeEnabled)
+    },
     (res) => {
       if (res && !res.ok) {
         statusText.textContent = res.error || "Помилка запуску";
@@ -189,7 +214,14 @@ queueBtn.addEventListener("click", () => {
   queueBtn.disabled = true;
   statusText.textContent = "Додавання в чергу YoinkDL...";
   statusText.className = "status-text";
-  chrome.runtime.sendMessage({ action: "add_to_queue", url, format: currentFormat }, (res) => {
+  chrome.runtime.sendMessage(
+    {
+      action: "add_to_queue",
+      url,
+      format: currentFormat,
+      to_cache: Boolean(cacheModeEnabled)
+    },
+    (res) => {
     queueBtn.disabled = false;
     if (res && res.ok) {
       statusText.textContent = res.message || "Додано в чергу YoinkDL!";
@@ -269,5 +301,28 @@ sendTelegramBtn.addEventListener("click", () => {
     }
   });
 });
+
+if (saveToFolderBtn) {
+  saveToFolderBtn.addEventListener("click", () => {
+    if (!lastFilepath) return;
+    saveToFolderBtn.disabled = true;
+    chrome.runtime.sendMessage({ action: "save_cached_file", filepath: lastFilepath }, (res) => {
+      saveToFolderBtn.disabled = false;
+      if (res && res.ok) {
+        if (res.filepath) {
+          lastFilepath = res.filepath;
+        }
+        lastInCache = false;
+        saveToFolderBtn.classList.add("hidden");
+        statusText.textContent = "Збережено в папку";
+        statusText.title = "Збережено в папку";
+        statusText.className = "status-text ok";
+      } else {
+        statusText.textContent = (res && res.error) || "Не вдалося зберегти файл у папку.";
+        statusText.className = "status-text err";
+      }
+    });
+  });
+}
 
 initPopup();

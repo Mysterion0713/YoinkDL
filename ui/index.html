@@ -36,11 +36,11 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1 class="brand-title">YoinkDL</h1>
-              <span id="versionBadge" class="version-badge">ver. 11.1</span>
+              <span id="versionBadge" class="version-badge">ver. 11.2</span>
               <button id="aboutBtn" class="icon-circle-btn" title="Про YoinkDL" aria-label="Про YoinkDL">i</button>
               <button id="updateBadgeBtn" class="update-badge-btn hidden" title="Доступне оновлення">
                 <span>⬆</span>
-                <span id="updateBadgeText">v11.1</span>
+                <span id="updateBadgeText">v11.2</span>
               </button>
             </div>
             <div class="brand-subtitle">Оболонка для yt-dlp · FFmpeg · gallery-dl</div>
@@ -319,6 +319,29 @@
               </div>
             </div>
 
+            <div class="advanced-cache-row">
+              <div class="adv-field adv-cache-ttl">
+                <div class="adv-field-head">
+                  <label for="cacheTtlSelect">Автоочищення кешу</label>
+                  <button type="button" class="help-dot" data-tip="Як довго зберігати файли в тимчасовому кеші перед автоочищенням (файли в буфері обміну не видаляються).">?</button>
+                </div>
+                <select id="cacheTtlSelect" class="select-input">
+                  <option value="1">1 год</option>
+                  <option value="6">6 год</option>
+                  <option value="24" selected>24 год</option>
+                  <option value="0">При виході</option>
+                </select>
+              </div>
+              <div class="switch-row">
+                <label class="switch-label">
+                  <input type="checkbox" id="cacheAutoCopySwitch" checked>
+                  <span class="switch-track"></span>
+                  <span>Автокопіювати з кешу в буфер (Ctrl+V)</span>
+                </label>
+                <button type="button" class="help-dot" data-tip="Після завантаження в кеш автоматично копіює файл у буфер обміну Windows для швидкої вставки в Telegram або Discord.">?</button>
+              </div>
+            </div>
+
             <div class="advanced-footer">
               <div class="switch-row">
                 <label class="switch-label">
@@ -429,11 +452,19 @@
       <!-- OUTPUT DIR, ACTIONS & PROGRESS CARD -->
       <section class="card actions-card">
         <div class="output-row">
-          <label for="outputDirInput" class="inline-label">Папка:</label>
+          <div class="segmented-control segmented-sm save-target-seg" id="saveTargetSegment" role="tablist" aria-label="Куди зберігати">
+            <button type="button" class="seg-btn active" data-save-target="folder">📁 У папку</button>
+            <button type="button" class="seg-btn" data-save-target="cache">⚡ У кеш</button>
+          </div>
           <input id="outputDirInput" type="text" class="text-input output-dir-input flex-1" spellcheck="false">
           <button id="pickDirBtn" type="button" class="btn btn-secondary btn-out">Обрати...</button>
           <button id="openDirBtn" type="button" class="btn btn-secondary btn-out" title="Відкрити папку завантажень">Відкрити</button>
+          <div id="cacheInlineControls" class="cache-inline-controls hidden">
+            <span id="cacheSizeBadge" class="meta-chip chip-cache" title="Поточний розмір тимчасового кешу">Кеш: 0 МБ</span>
+            <button id="clearCacheBtn" type="button" class="btn btn-ghost btn-out btn-icon-only" title="Очистити кеш" aria-label="Очистити кеш">🧹</button>
+          </div>
           <div class="divider-v"></div>
+          <button id="saveFromCacheBtn" type="button" class="btn btn-secondary btn-out btn-save-cache hidden" title="Перенести файл із кешу в постійну папку збереження">💾 Зберегти в папку</button>
           <button id="revealFileBtn" type="button" class="btn btn-secondary btn-out" disabled title="Показати останній файл у Провіднику">Показати файл</button>
           <button id="copyFileBtn" type="button" class="btn btn-secondary btn-out" disabled title="Скопіювати останній файл у буфер обміну">📋 Копіювати</button>
           <button id="telegramBtn" type="button" class="btn btn-telegram btn-out" disabled title="Скопіювати файл і відкрити Telegram (Ctrl+V)">
@@ -506,7 +537,7 @@
           <img src="icon.png" alt="YoinkDL" class="modal-logo" draggable="false">
           <div>
             <h3 id="aboutModalTitle" class="modal-title">YoinkDL</h3>
-            <div id="aboutVersionLine" class="modal-subtitle">Версія 11.1 · Edge WebView2</div>
+            <div id="aboutVersionLine" class="modal-subtitle">Версія 11.2 · Edge WebView2</div>
           </div>
         </div>
         <button type="button" class="modal-close-btn" data-close-modal="aboutModal">✕</button>

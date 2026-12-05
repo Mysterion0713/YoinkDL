@@ -28,6 +28,7 @@ from yoinkdl_shared import (
     GITHUB_LATEST_API_URL,
     GITHUB_RELEASES_URL,
     UPDATE_PRESERVE_FILES,
+    check_download_sha256,
     is_newer_version,
     make_utf8_env,
     parse_version_tuple,
@@ -64,10 +65,10 @@ def extract_sha256_digest(raw_digest: str | None) -> str:
 
 
 def verify_file_sha256(file_path: Path, expected_sha256: str | None) -> bool:
-    """Compute SHA-256 of file_path and compare via hmac.compare_digest when expected hash is present."""
+    """Compare SHA-256 of file_path via hmac.compare_digest. Without a valid expected hash returns False."""
     expected = extract_sha256_digest(expected_sha256)
     if not expected:
-        return True
+        return False
     if not file_path.is_file():
         return False
     h = hashlib.sha256()
@@ -308,15 +309,78 @@ def build_apply_update_bat_script(
                 "if not errorlevel 1 ping 127.0.0.1 -n 2 >nul",
             ]
         )
+    opts = "/IS /IT /IM /R:3 /W:1 /NFL /NDL /NJH /NJS /NP >nul"
+    # 1) Резервна копія всього, що буде замінено. Без неї встановлення не починається.
+    lines.extend(
+        [
+            'set "BACKUP_DIR=%STAGE_DIR%_backup"',
+            'set "UPDATE_LOG=%APP_DIR%\\update_error.log"',
+            'set "BACKUP_FAILED="',
+            'if exist "%BACKUP_DIR%" rmdir /S /Q "%BACKUP_DIR%" >nul 2>&1',
+            'mkdir "%BACKUP_DIR%" >nul 2>&1',
+            "ver >nul",
+            'for %%F in ("%PAYLOAD_ROOT%\\*") do (',
+            "    ver >nul",
+            '    if exist "%APP_DIR%\\%%~nxF" copy /Y "%APP_DIR%\\%%~nxF" "%BACKUP_DIR%\\" >nul',
+            '    if errorlevel 1 set "BACKUP_FAILED=1"',
+            ")",
+            'for /D %%D in ("%PAYLOAD_ROOT%\\*") do (',
+            "    ver >nul",
+            f'    if exist "%APP_DIR%\\%%~nxD" robocopy "%APP_DIR%\\%%~nxD" "%BACKUP_DIR%\\%%~nxD" /E {opts}',
+            '    if errorlevel 8 set "BACKUP_FAILED=1"',
+            ")",
+            "if defined BACKUP_FAILED goto :backup_failed",
+        ]
+    )
+    # 2) Копіювання з перевіркою коду robocopy (8 і вище — помилка)
     lines.extend(
         [
             f'robocopy "%PAYLOAD_ROOT%" "%APP_DIR%" /E /IS /IT /IM /R:8 /W:1 /NFL /NDL /NJH /NJS /NP /XD "_internal" "browser_extension" /XF {excl_list} >nul',
-            'if exist "%PAYLOAD_ROOT%\\_internal" (',
-            '    robocopy "%PAYLOAD_ROOT%\\_internal" "%APP_DIR%\\_internal" /MIR /IS /IT /IM /R:3 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
-            ")",
-            'if exist "%PAYLOAD_ROOT%\\browser_extension" (',
-            '    robocopy "%PAYLOAD_ROOT%\\browser_extension" "%APP_DIR%\\browser_extension" /MIR /IS /IT /IM /R:3 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
-            ")",
+            "if errorlevel 8 goto :rollback",
+        ]
+    )
+    for sub_dir, label in (("_internal", "skip_internal"), ("browser_extension", "skip_extension")):
+        lines.extend(
+            [
+                f'if not exist "%PAYLOAD_ROOT%\\{sub_dir}" goto :{label}',
+                f'robocopy "%PAYLOAD_ROOT%\\{sub_dir}" "%APP_DIR%\\{sub_dir}" /MIR {opts}',
+                "if errorlevel 8 goto :rollback",
+                f":{label}",
+            ]
+        )
+    lines.extend(
+        [
+            'if exist "%ZIP_FILE%" del /F /Q "%ZIP_FILE%" >nul 2>&1',
+            'rmdir /S /Q "%BACKUP_DIR%" >nul 2>&1',
+            "goto :finish",
+            "",
+            ":backup_failed",
+            '>>"%UPDATE_LOG%" echo [%DATE% %TIME%] Не вдалося створити резервну копію. Оновлення не встановлено. Архів: "%ZIP_FILE%"',
+            'rmdir /S /Q "%BACKUP_DIR%" >nul 2>&1',
+            "goto :finish",
+            "",
+            ":rollback",
+            '>>"%UPDATE_LOG%" echo [%DATE% %TIME%] Помилка robocopy під час оновлення, відновлення попередньої версії. Архів: "%ZIP_FILE%"',
+            'set "RESTORE_FAILED="',
+            f'robocopy "%BACKUP_DIR%" "%APP_DIR%" /E /XD "_internal" "browser_extension" {opts}',
+            'if errorlevel 8 set "RESTORE_FAILED=1"',
+        ]
+    )
+    for sub_dir, label in (("_internal", "restored_internal"), ("browser_extension", "restored_extension")):
+        lines.extend(
+            [
+                f'if not exist "%BACKUP_DIR%\\{sub_dir}" goto :{label}',
+                f'robocopy "%BACKUP_DIR%\\{sub_dir}" "%APP_DIR%\\{sub_dir}" /MIR {opts}',
+                'if errorlevel 8 set "RESTORE_FAILED=1"',
+                f":{label}",
+            ]
+        )
+    lines.extend(
+        [
+            'if defined RESTORE_FAILED >>"%UPDATE_LOG%" echo [%DATE% %TIME%] Відновлення неповне. Резервна копія: "%BACKUP_DIR%"',
+            'if not defined RESTORE_FAILED rmdir /S /Q "%BACKUP_DIR%" >nul 2>&1',
+            "",
+            ":finish",
         ]
     )
     if relaunch:
@@ -331,7 +395,6 @@ def build_apply_update_bat_script(
     lines.extend(
         [
             'if exist "%STAGE_DIR%" rmdir /S /Q "%STAGE_DIR%" >nul 2>&1',
-            'if not "%ZIP_FILE%"=="" if exist "%ZIP_FILE%" del /F /Q "%ZIP_FILE%" >nul 2>&1',
             '(goto) 2>nul & del /F /Q "%~f0"',
             "",
         ]
@@ -474,6 +537,7 @@ def update_gallery_dl_binary(
             if chk_f.read(2) != b"MZ":
                 raise RuntimeError("Некоректний PE-заголовок gallery-dl.exe.")
 
+        check_download_sha256(part_path, dl_url, _emit_log)
         safe_atomic_replace(part_path, gallery_exe)
         after_ver = get_gallery_dl_version(gallery_exe) or latest_ver
         return ("updated", after_ver or "оновлено")

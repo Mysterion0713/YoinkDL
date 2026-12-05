@@ -40,6 +40,8 @@
     hasVideoStream: false,
     previewDuration: 0,
     lastDownloadedFile: "",
+    lastDownloadedInCache: false,
+    cacheStats: { count: 0, bytes: 0 },
     activeTab: "log",
     logCollapsed: true,
     advancedOpen: false,
@@ -441,9 +443,13 @@
     $("gpuAccelSwitch").checked = Boolean(cfg.gpu_accel);
     $("fastCutSwitch").checked = Boolean(cfg.fast_cut);
     $("closeToTraySwitch").checked = Boolean(cfg.close_to_tray);
+    $("cacheAutoCopySwitch").checked = cfg.cache_auto_copy !== undefined ? Boolean(cfg.cache_auto_copy) : true;
+    const ttlVal = cfg.cache_ttl_hours !== undefined ? String(cfg.cache_ttl_hours) : "24";
+    $("cacheTtlSelect").value = ["1", "6", "24", "0"].includes(ttlVal) ? ttlVal : "24";
     $("outputDirInput").value = cfg.output_dir || "";
     $("extraExtIdInput").value = cfg.extra_extension_id || "";
 
+    setSaveTargetUI(Boolean(cfg.save_to_cache), false);
     setCookiesFileUI(cfg.cookies_file || "");
     setClipOutputUI(cfg.clip_output_mode || "MP4", false);
     syncQualitySliderFromSelect();
@@ -494,6 +500,51 @@
     const btn = $("cutModeToggleBtn");
     btn.classList.toggle("fast-mode", fast);
     btn.textContent = fast ? "⚡ Швидка (keyframe)" : "🎯 Точна (до кадру)";
+  }
+
+  function setSaveTargetUI(toCache, persist = true) {
+    const isCache = Boolean(toCache);
+    state.config.save_to_cache = isCache;
+    document.querySelectorAll("#saveTargetSegment .seg-btn").forEach((btn) => {
+      const target = btn.dataset.saveTarget === "cache";
+      btn.classList.toggle("active", target === isCache);
+    });
+
+    const dirInput = $("outputDirInput");
+    dirInput.classList.toggle("cache-dimmed", isCache);
+    dirInput.disabled = isCache;
+    if (isCache) {
+      dirInput.value = "";
+      dirInput.placeholder = "Тимчасовий кеш (для швидкого пересилу без засмічення диска)";
+    } else {
+      dirInput.placeholder = "";
+      dirInput.value = state.config.output_dir || "";
+    }
+
+    $("pickDirBtn").classList.toggle("hidden", isCache);
+    $("openDirBtn").classList.toggle("hidden", isCache);
+    $("cacheInlineControls").classList.toggle("hidden", !isCache);
+
+    if (persist) {
+      saveConfigPatch({ save_to_cache: isCache });
+    }
+  }
+
+  function formatCacheMb(bytes) {
+    const b = Math.max(0, Number(bytes) || 0);
+    if (b === 0) return "0 МБ";
+    const mb = b / (1024 * 1024);
+    if (mb < 0.1) return "<0.1 МБ";
+    return `${mb.toFixed(1)} МБ`;
+  }
+
+  function updateCacheStatsUI(stats) {
+    const count = Math.max(0, Number(stats && stats.count) || 0);
+    const bytes = Math.max(0, Number(stats && stats.bytes) || 0);
+    state.cacheStats = { count, bytes };
+    const badge = $("cacheSizeBadge");
+    badge.textContent = `Кеш: ${formatCacheMb(bytes)}`;
+    badge.title = `Файлів у кеші: ${count} (${formatCacheMb(bytes)})`;
   }
 
   function setCookiesFileUI(pathStr) {
@@ -582,7 +633,8 @@
       quality: $("qualitySelect").value,
       audio_quality: $("audioQualitySelect").value,
       mute_audio: $("muteCheck").checked,
-      output_dir: $("outputDirInput").value.trim(),
+      output_dir: state.config.save_to_cache ? (state.config.output_dir || "") : $("outputDirInput").value.trim(),
+      save_to_cache: Boolean(state.config.save_to_cache),
       overwrite: $("overwriteCheck").checked,
       playlist: $("playlistCheck").checked,
       clip_enabled: $("clipCheck").checked,
@@ -766,7 +818,15 @@
 
       const meta = document.createElement("div");
       meta.className = "history-item-meta";
-      meta.innerHTML = `<span class="meta-chip">${escapeHtml(item.format || "")}</span><span>${escapeHtml(item.time || "")}</span>`;
+      const inCache = Boolean(item.in_cache);
+      const fileExists = item.file_exists !== undefined ? Boolean(item.file_exists) : Boolean(item.filepath);
+      let cacheMetaHtml = "";
+      if (inCache && fileExists) {
+        cacheMetaHtml = `<span class="meta-chip chip-cache">Кеш</span>`;
+      } else if (inCache && !fileExists) {
+        cacheMetaHtml = `<span class="history-cache-pruned">Очищено з кешу</span>`;
+      }
+      meta.innerHTML = `<span class="meta-chip">${escapeHtml(item.format || "")}</span>${cacheMetaHtml}<span>${escapeHtml(item.time || "")}</span>`;
 
       main.appendChild(title);
       main.appendChild(meta);
@@ -786,7 +846,24 @@
       });
       actions.appendChild(useBtn);
 
-      if (item.filepath) {
+      if (item.filepath && (!inCache || fileExists)) {
+        if (inCache && fileExists) {
+          const saveBtn = document.createElement("button");
+          saveBtn.type = "button";
+          saveBtn.className = "btn btn-secondary btn-xs btn-save-cache";
+          saveBtn.textContent = "💾 В папку";
+          saveBtn.title = "Зберегти з кешу в постійну папку";
+          saveBtn.addEventListener("click", async () => {
+            const res = await callApi("save_cached_file_to_folder", item.filepath);
+            if (res && res.ok) {
+              const refreshed = await callApi("get_history");
+              if (Array.isArray(refreshed)) state.history = refreshed;
+              renderHistoryModal();
+            }
+          });
+          actions.appendChild(saveBtn);
+        }
+
         const showBtn = document.createElement("button");
         showBtn.type = "button";
         showBtn.className = "btn btn-ghost btn-xs";
@@ -1045,12 +1122,19 @@
 
       case "post_download": {
         const enabled = Boolean(payload.enabled && payload.filepath);
+        const inCache = Boolean(enabled && payload.in_cache);
         state.lastDownloadedFile = enabled ? payload.filepath : "";
+        state.lastDownloadedInCache = inCache;
         $("revealFileBtn").disabled = !enabled;
         $("copyFileBtn").disabled = !enabled;
         $("telegramBtn").disabled = !enabled;
+        $("saveFromCacheBtn").classList.toggle("hidden", !inCache);
         break;
       }
+
+      case "cache_stats":
+        updateCacheStatsUI(payload);
+        break;
 
       case "queue_updated":
         renderQueue(payload.items || []);
@@ -1134,8 +1218,9 @@
       case "drop_source": {
         const src = String(payload.url || payload.path || "").trim();
         if (!src) break;
-        if (payload.mode === "audio") {
+        if (payload.mode === "audio" || payload.mode === "mp3" || payload.mode === "m4a") {
           setModeUI(state.options.mode_audio, true);
+          applyExternalAudioFormat(payload.mode);
         } else if (payload.mode === "video") {
           setModeUI(state.options.mode_video, true);
         }
@@ -1148,6 +1233,19 @@
       default:
         break;
     }
+  }
+
+  // "m4a" / "mp3" з розширення визначають і якість аудіо, "audio" лишає збережену
+  function applyExternalAudioFormat(fmt) {
+    if (fmt !== "mp3" && fmt !== "m4a") return;
+    const select = $("audioQualitySelect");
+    const values = Array.from(select.options).map((o) => o.value);
+    const isM4a = (v) => v.includes("M4A");
+    if (fmt === "m4a" ? isM4a(select.value) : !isM4a(select.value)) return;
+    const next = values.find((v) => (fmt === "m4a" ? isM4a(v) : !isM4a(v)));
+    if (!next) return;
+    select.value = next;
+    saveConfigPatch({ audio_quality: next });
   }
 
   window.__yoinkEvent = handleBackendEvent;
@@ -1440,6 +1538,11 @@
     });
 
     $("closeToTraySwitch").addEventListener("change", () => saveConfigPatch({ close_to_tray: $("closeToTraySwitch").checked }));
+    $("cacheAutoCopySwitch").addEventListener("change", () => saveConfigPatch({ cache_auto_copy: $("cacheAutoCopySwitch").checked }));
+    $("cacheTtlSelect").addEventListener("change", () => {
+      const ttl = Number($("cacheTtlSelect").value);
+      saveConfigPatch({ cache_ttl_hours: Number.isFinite(ttl) ? ttl : 24 });
+    });
 
     // Cookies & selects
     $("cookiesSelect").addEventListener("change", () => {
@@ -1520,9 +1623,34 @@
       );
     });
 
-    // Output directory & post-download actions
+    // Output directory, cache toggle & post-download actions
+    document.querySelectorAll("#saveTargetSegment .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const toCache = btn.dataset.saveTarget === "cache";
+        setSaveTargetUI(toCache, true);
+        if (toCache) {
+          callApi("get_cache_stats").then((st) => {
+            if (st) updateCacheStatsUI(st);
+          });
+        }
+      });
+    });
+    $("clearCacheBtn").addEventListener("click", async () => {
+      const res = await callApi("clear_cache");
+      if (res && res.cache_stats) {
+        updateCacheStatsUI(res.cache_stats);
+      }
+    });
+    $("saveFromCacheBtn").addEventListener("click", async () => {
+      const res = await callApi("save_cached_file_to_folder", state.lastDownloadedFile);
+      if (res && res.cache_stats) {
+        updateCacheStatsUI(res.cache_stats);
+      }
+    });
     $("outputDirInput").addEventListener("change", () => {
-      saveConfigPatch({ output_dir: $("outputDirInput").value.trim() });
+      if (!state.config.save_to_cache) {
+        saveConfigPatch({ output_dir: $("outputDirInput").value.trim() });
+      }
     });
     $("pickDirBtn").addEventListener("click", async () => {
       const res = await callApi("pick_output_dir");
@@ -1705,8 +1833,13 @@
       if (init.ffmpeg) handleBackendEvent("ffmpeg_status", init.ffmpeg);
       if (init.native_host) renderNativeHostStatus(init.native_host);
       if (init.update_info) handleBackendEvent("update_available", init.update_info);
+      if (init.cache_stats) updateCacheStatsUI(init.cache_stats);
       if (init.last_downloaded_file) {
-        handleBackendEvent("post_download", { enabled: true, filepath: init.last_downloaded_file });
+        handleBackendEvent("post_download", {
+          enabled: true,
+          filepath: init.last_downloaded_file,
+          in_cache: Boolean(init.last_downloaded_in_cache),
+        });
       }
     }
 

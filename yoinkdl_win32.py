@@ -39,6 +39,70 @@ from yoinkdl_shared import (
 )
 
 
+def get_clipboard_hdrop_paths() -> set[str]:
+    """
+    Safely read Windows clipboard CF_HDROP file paths and return a set of normalized
+    absolute paths (os.path.normcase(os.path.abspath(...))). Returns empty set on error
+    or non-Windows platforms so cache pruning never deletes files awaiting Ctrl+V.
+    """
+    if sys.platform != "win32":
+        return set()
+    CF_HDROP = 15
+    paths: set[str] = set()
+    try:
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+        user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+        user32.GetClipboardData.argtypes = [wintypes.UINT]
+        user32.GetClipboardData.restype = wintypes.HANDLE
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+
+        shell32.DragQueryFileW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.UINT,
+            wintypes.LPWSTR,
+            wintypes.UINT,
+        ]
+        shell32.DragQueryFileW.restype = wintypes.UINT
+
+        opened = False
+        for _ in range(3):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.015)
+        if not opened:
+            return set()
+        try:
+            if not user32.IsClipboardFormatAvailable(CF_HDROP):
+                return set()
+            hdrop = user32.GetClipboardData(CF_HDROP)
+            if not hdrop:
+                return set()
+            count = int(shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0))
+            for idx in range(count):
+                needed = int(shell32.DragQueryFileW(hdrop, idx, None, 0))
+                if needed <= 0:
+                    continue
+                buf = ctypes.create_unicode_buffer(needed + 1)
+                written = int(shell32.DragQueryFileW(hdrop, idx, buf, needed + 1))
+                if written > 0 and buf.value:
+                    paths.add(os.path.normcase(os.path.abspath(buf.value)))
+        finally:
+            try:
+                user32.CloseClipboard()
+            except Exception:
+                pass
+    except Exception:
+        return set()
+    return paths
+
+
 def cleanup_orphan_temp_files() -> tuple[int, int]:
     """
     Перевіряє %TEMP% на старі «сирітські» файли yoinkdl_prev_<pid>_*, yoinkdl_suno_prev_<pid>_*,
@@ -651,7 +715,7 @@ class LocalIPCServer:
         get_status: Callable[[], dict[str, Any]],
         on_focus: Callable[[], None],
         on_open_url: Callable[[str, str], None],
-        on_add_to_queue: Callable[[str, str], int],
+        on_add_to_queue: Callable[..., int],
         on_reload_history: Callable[[], None],
         debug_log_fn: Callable[[str, str], None] | None = None,
     ) -> None:
@@ -712,6 +776,7 @@ class LocalIPCServer:
                             "version": APP_VERSION,
                             "hidden_in_tray": bool(st.get("hidden_in_tray", False)),
                             "is_downloading": bool(st.get("is_downloading", False)),
+                            "busy": bool(st.get("busy", st.get("is_downloading", False))),
                         },
                     )
                     return
@@ -734,7 +799,11 @@ class LocalIPCServer:
                 if self.path == "/add_to_queue":
                     url = str(data.get("url") or "").strip()
                     mode_str = str(data.get("mode") or "video").strip()
-                    q_cnt = parent_ipc._on_add_to_queue(url, mode_str)
+                    to_cache = bool(data.get("to_cache", False))
+                    try:
+                        q_cnt = parent_ipc._on_add_to_queue(url, mode_str, to_cache)
+                    except TypeError:
+                        q_cnt = parent_ipc._on_add_to_queue(url, mode_str)
                     self._send_json(200, {"ok": True, "queue_count": q_cnt})
                     return
                 if self.path == "/reload_history":

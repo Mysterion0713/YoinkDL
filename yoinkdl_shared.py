@@ -6,6 +6,7 @@ Zero GUI imports (no tkinter, customtkinter, webview, PIL).
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import ctypes
 import hashlib
 import html
@@ -35,7 +36,7 @@ if sys.platform == "win32":
 
 
 APP_NAME = "YoinkDL"
-APP_VERSION = "11.1"
+APP_VERSION = "11.2"
 GITHUB_REPO = "Mysterion0713/YoinkDL"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -195,6 +196,165 @@ TEMP_FILE_REGEX = re.compile(
     r"\.(?:webp|image)$|^\.suno_(?:src|cover)|^yoinkdl_(?:prev|suno_prev)_)",
     re.IGNORECASE,
 )
+
+FINAL_MEDIA_EXTS: tuple[str, ...] = (
+    ".mp4", ".mp3", ".m4a", ".gif", ".mkv", ".webm", ".mov", ".opus", ".ogg", ".wav", ".flac", ".aac",
+)
+
+# Хвіст імені після "<stem>", який мають лише проміжні файли yt-dlp / FFmpeg
+_YTDLP_FORMAT_ID = r"\.f(?:\d[\w-]*|(?:hls|dash|http)[\w.-]*?)"
+_OWNED_STEM_TAIL_REGEX = re.compile(
+    rf"^(?:(?:{_YTDLP_FORMAT_ID})?(?:\.temp)?(?:\.\w{{2,5}})?(?:\.part(?:-Frag\d+)?(?:\.part)?|\.ytdl)"
+    rf"|{_YTDLP_FORMAT_ID}\.(?:mp4|m4a|webm|mkv|mp3|opus)"
+    r"|\.temp\.(?:mp4|gif|mkv|webm|m4a|mp3)"
+    r"|[._-]palette[._-]?\w*\.png"
+    r"|\.(?:webp|image))$",
+    re.IGNORECASE,
+)
+
+
+def add_media_stem(stems: set[str], filepath: str) -> None:
+    """Запам'ятовує базову назву файлу активного завантаження (без .fNNN / .temp)."""
+    stem = Path(str(filepath or "")).stem
+    stem = re.sub(rf"(?:{_YTDLP_FORMAT_ID}|\.temp)$", "", stem, flags=re.IGNORECASE)
+    if stem:
+        stems.add(stem)
+
+
+def is_owned_temp_file(filename: str, stems: set[str] | tuple[str, ...] = (), pid: int | None = None) -> bool:
+    """
+    True лише для тимчасового файлу, який належить YoinkDL:
+    - за PID: наші власні імена з PID процесу;
+    - за "stem.": проміжний файл активного завантаження з відомою базовою назвою.
+    Файли користувача без такої ознаки ніколи не вважаються тимчасовими.
+    """
+    name = str(filename or "")
+    low = name.lower()
+    if pid is not None:
+        if re.search(rf"\.{pid}(?:_\d+)+\.temp\.\w+$", low):
+            return True
+        if re.match(rf"^(?:\.suno_(?:src|cover_raw|cover)|yoinkdl_(?:suno_)?prev)_{pid}_", low):
+            return True
+    for stem in stems:
+        if stem and low.startswith(stem.lower()):
+            if _OWNED_STEM_TAIL_REGEX.match(name[len(stem):]):
+                return True
+    return False
+
+
+def cleanup_owned_temp_files(
+    output_dir: str,
+    pre_existing: set[str],
+    start_time: float,
+    stems: set[str] | tuple[str, ...] = (),
+    pid: int | None = None,
+) -> None:
+    """Видаляє лише власні тимчасові файли. Наявні раніше — тільки .part/.ytdl, які ми дописували."""
+    try:
+        names = os.listdir(output_dir)
+    except OSError:
+        return
+    for fname in names:
+        if not is_owned_temp_file(fname, stems, pid):
+            continue
+        fp = Path(output_dir) / fname
+        try:
+            if not fp.is_file():
+                continue
+            if fname in pre_existing:
+                resumed = re.search(r"\.(?:part(?:-Frag\d+)?|ytdl)$", fname, re.IGNORECASE)
+                if not resumed or fp.stat().st_mtime < start_time - 2.0:
+                    continue
+            fp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def resolve_final_file(
+    output_dir: str,
+    pre_existing: set[str],
+    detected_filepath: str | None,
+    start_time: float,
+    allowed_stems: set[str] | tuple[str, ...] = (),
+) -> str | None:
+    """Знаходить готовий файл. Запасний пошук бере лише медіафайли з назвою поточного завантаження."""
+    if detected_filepath and os.path.isfile(detected_filepath):
+        return detected_filepath
+    stems = set(allowed_stems)
+    if detected_filepath:
+        add_media_stem(stems, detected_filepath)
+        base = Path(detected_filepath)
+        own: set[str] = set()
+        add_media_stem(own, detected_filepath)
+        for stem in own:
+            for ext in FINAL_MEDIA_EXTS:
+                cand = base.with_name(stem + ext)
+                if cand.is_file():
+                    return str(cand)
+    wanted = {s.lower() for s in stems}
+    wanted |= {clean_title_string(s).lower() for s in stems if clean_title_string(s)}
+    if not wanted:
+        return None
+    found: list[tuple[float, str]] = []
+    try:
+        for fn in os.listdir(output_dir):
+            fp = Path(output_dir) / fn
+            if fp.suffix.lower() not in FINAL_MEDIA_EXTS or fp.stem.lower() not in wanted:
+                continue
+            if TEMP_FILE_REGEX.search(fn) or not fp.is_file():
+                continue
+            mt = fp.stat().st_mtime
+            if fn not in pre_existing or mt >= start_time - 2.0:
+                found.append((mt, str(fp)))
+    except OSError:
+        return None
+    return max(found)[1] if found else None
+
+
+def resolve_external_mode(mode: str, saved_audio_quality: str = "") -> dict[str, str]:
+    """Перетворює формат із розширення / CLI (video, audio, mp3, m4a) на поля завдання."""
+    low = str(mode or "").strip().lower()
+    if low == "m4a":
+        return {"mode": MODE_AUDIO, "audio_quality": AUDIO_Q_M4A}
+    if low == "mp3":
+        quality = saved_audio_quality if saved_audio_quality in (AUDIO_Q_MP3_320, AUDIO_Q_MP3_192) else AUDIO_Q_MP3_320
+        return {"mode": MODE_AUDIO, "audio_quality": quality}
+    if low == "audio":
+        return {"mode": MODE_AUDIO}
+    return {"mode": MODE_VIDEO}
+
+
+def fetch_expected_sha256(download_url: str, timeout: float = 15.0) -> str:
+    """Читає SHA2-256SUMS поруч із файлом релізу. Порожній рядок — суми недоступні."""
+    base, _, asset = str(download_url or "").rpartition("/")
+    if not base or not asset:
+        return ""
+    try:
+        req = urllib.request.Request(f"{base}/SHA2-256SUMS", headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == asset and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            return parts[0].lower()
+    return ""
+
+
+def check_download_sha256(file_path: Path, download_url: str, log_cb: Callable[[str], None] | None = None) -> None:
+    """Кидає RuntimeError, якщо SHA-256 не збігається. Якщо суми недоступні — пише про це в журнал."""
+    expected = fetch_expected_sha256(download_url)
+    if not expected:
+        if log_cb is not None:
+            log_cb(f"⚠ SHA2-256SUMS недоступний — {file_path.name} не перевірено за контрольною сумою.")
+        return
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise RuntimeError("Контрольна сума SHA-256 завантаженого файлу не збігається.")
 
 
 @dataclass
@@ -366,6 +526,10 @@ def get_default_config() -> dict[str, Any]:
         "gpu_accel": True,
         "fast_cut": False,
         "close_to_tray": False,
+        "save_to_cache": False,
+        "cache_auto_copy": True,
+        "cache_ttl_hours": 24,
+        "cache_max_mb": 500,
         "extra_extension_id": "",
         "log_collapsed": False,
         "window_width": 980,
@@ -438,11 +602,21 @@ def normalize_loaded_config(raw: dict[str, Any]) -> dict[str, Any]:
         "gpu_accel",
         "fast_cut",
         "close_to_tray",
+        "save_to_cache",
+        "cache_auto_copy",
         "log_collapsed",
         "window_maximized",
     ):
         if isinstance(raw.get(bkey), bool):
             cfg[bkey] = raw[bkey]
+
+    saved_ttl = raw.get("cache_ttl_hours")
+    if isinstance(saved_ttl, int) and not isinstance(saved_ttl, bool) and saved_ttl in CACHE_TTL_OPTIONS:
+        cfg["cache_ttl_hours"] = saved_ttl
+
+    saved_max_mb = raw.get("cache_max_mb")
+    if isinstance(saved_max_mb, int) and not isinstance(saved_max_mb, bool) and 50 <= saved_max_mb <= 10000:
+        cfg["cache_max_mb"] = saved_max_mb
 
     extra_id = raw.get("extra_extension_id")
     if isinstance(extra_id, str):
@@ -781,6 +955,9 @@ def ensure_gallery_dl_exe(
             if chk_f.read(2) != b"MZ":
                 raise RuntimeError("Некоректний PE-заголовок gallery-dl.exe.")
 
+        if total > 0 and downloaded != total:
+            raise RuntimeError("Завантаження gallery-dl.exe обірвалося.")
+        check_download_sha256(part_path, dl_url, progress_cb)
         safe_atomic_replace(part_path, target)
         return target
     except Exception:
@@ -1465,8 +1642,12 @@ def sanitize_clean_filename(filepath: str, allow_overwrite: bool = False) -> str
     if cleaned == stem:
         return filepath
     target = p.with_name(cleaned + p.suffix)
-    if target.exists() and target != p and not allow_overwrite:
-        target = p.with_name(f"{cleaned}_{int(time.time()) % 10000}{p.suffix}")
+    if not allow_overwrite:
+        idx = 1
+        # samefile: на Windows ім'я, що відрізняється лише регістром, — це той самий файл
+        while target.exists() and not target.samefile(p):
+            target = p.with_name(f"{cleaned}_{idx}{p.suffix}")
+            idx += 1
     try:
         safe_atomic_replace(p, target)
         return str(target)
@@ -2133,6 +2314,7 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--open-url", type=str, default="")
     parser.add_argument("--queue-url", type=str, default="")
     parser.add_argument("--mode", type=str, default="")
+    parser.add_argument("--to-cache", action="store_true", default=False)
     parser.add_argument("--ignore-pid", type=int, default=0)
     args, _ = parser.parse_known_args(argv)
     return args
@@ -2176,20 +2358,25 @@ def load_history_file() -> list[dict[str, Any]]:
     return []
 
 
+_history_lock = threading.RLock()
+
+
 def save_history_file(items: list[dict[str, Any]]) -> None:
     """Atomically persist history.json."""
     hist_path = get_history_path()
-    tmp_h = hist_path.with_suffix(".tmp")
-    tmp_h.write_text(
-        json.dumps(items[:MAX_HISTORY_ITEMS], ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    safe_atomic_replace(tmp_h, hist_path)
+    tmp_h = hist_path.with_name(f"{hist_path.stem}.{os.getpid()}_{threading.get_ident()}.tmp")
+    try:
+        tmp_h.write_text(
+            json.dumps(items[:MAX_HISTORY_ITEMS], ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        safe_atomic_replace(tmp_h, hist_path)
+    finally:
+        tmp_h.unlink(missing_ok=True)
 
 
 def append_history_entry(title: str, url: str, fmt_badge: str, filepath: str | None) -> list[dict[str, Any]]:
     """Insert or deduplicate an entry at the top of history.json and save atomically."""
-    items = load_history_file()
     entry = {
         "time": datetime.now().strftime("%d.%m %H:%M"),
         "title": (title or url)[:110],
@@ -2197,14 +2384,328 @@ def append_history_entry(title: str, url: str, fmt_badge: str, filepath: str | N
         "format": fmt_badge,
         "filepath": filepath or "",
     }
-    items = [e for e in items if e.get("url") != url]
-    items.insert(0, entry)
-    items = items[:MAX_HISTORY_ITEMS]
-    try:
-        save_history_file(items)
-    except Exception:
-        pass
+    with _history_lock:
+        items = [e for e in load_history_file() if e.get("url") != url]
+        items.insert(0, entry)
+        items = items[:MAX_HISTORY_ITEMS]
+        try:
+            save_history_file(items)
+        except Exception:
+            pass
     return items
+
+
+def update_history_filepath(old_filepath: str, new_filepath: str) -> list[dict[str, Any]]:
+    """Update matching filepath entries in history.json atomically (e.g. after moving from cache)."""
+    old_norm = os.path.normcase(os.path.abspath(str(old_filepath))) if old_filepath else ""
+    with _history_lock:
+        items = load_history_file()
+        changed = False
+        if old_norm:
+            for item in items:
+                fp = str(item.get("filepath") or "").strip()
+                if fp and os.path.normcase(os.path.abspath(fp)) == old_norm:
+                    item["filepath"] = str(new_filepath)
+                    changed = True
+        if changed:
+            try:
+                save_history_file(items)
+            except Exception:
+                pass
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Media cache manager (%TEMP%\YoinkDL_cache)
+# ---------------------------------------------------------------------------
+MEDIA_CACHE_DIR_NAME = "YoinkDL_cache"
+CACHE_TTL_OPTIONS: tuple[int, ...] = (1, 6, 24, 0)
+CACHE_DEFAULT_TTL_HOURS = 24
+CACHE_DEFAULT_MAX_MB = 500
+CACHE_DEFAULT_MAX_FILES = 12
+CACHE_DEFAULT_MIN_AGE_SEC = 300.0
+
+
+def get_media_cache_dir(create: bool = True) -> Path:
+    """Return %TEMP%\\YoinkDL_cache (creating it on demand)."""
+    cache_dir = Path(tempfile.gettempdir()) / MEDIA_CACHE_DIR_NAME
+    if create:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    return cache_dir
+
+
+def _norm_abs_path(p: str | Path) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(str(p)))
+    except Exception:
+        return os.path.normcase(str(p))
+
+
+def _normalize_protected_paths(protected_paths: set[str] | None) -> set[str]:
+    normed: set[str] = set()
+    if not protected_paths:
+        return normed
+    for raw in protected_paths:
+        if not raw:
+            continue
+        s = str(raw).strip()
+        if not s:
+            continue
+        normed.add(_norm_abs_path(s))
+        try:
+            normed.add(os.path.normcase(str(Path(s).resolve(strict=False))))
+        except Exception:
+            pass
+    return normed
+
+
+def _is_path_protected(fp: Path, protected_norm: set[str]) -> bool:
+    if not protected_norm:
+        return False
+    p_abs = _norm_abs_path(fp)
+    if p_abs in protected_norm:
+        return True
+    try:
+        p_res = os.path.normcase(str(fp.resolve(strict=False)))
+        if p_res in protected_norm:
+            return True
+    except Exception:
+        p_res = p_abs
+    for prot in protected_norm:
+        try:
+            if os.path.commonpath([p_abs, prot]) == prot or os.path.commonpath([p_res, prot]) == prot:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def is_in_media_cache(filepath: str | Path | None) -> bool:
+    """Safely check whether filepath lies inside %TEMP%\\YoinkDL_cache (works even if already deleted)."""
+    if not filepath:
+        return False
+    raw = str(filepath).strip()
+    if not raw:
+        return False
+    try:
+        cache_dir = get_media_cache_dir(create=False)
+        cache_norm = os.path.normcase(str(cache_dir.resolve(strict=False)))
+        target_norm = os.path.normcase(str(Path(raw).resolve(strict=False)))
+        if target_norm == cache_norm:
+            return False
+        return os.path.commonpath([cache_norm, target_norm]) == cache_norm
+    except (ValueError, OSError):
+        return False
+
+
+def get_media_cache_stats() -> dict[str, int]:
+    """Return {'count': N, 'bytes': B} for all files currently in YoinkDL_cache."""
+    cache_dir = get_media_cache_dir(create=False)
+    if not cache_dir.is_dir():
+        return {"count": 0, "bytes": 0}
+    count = 0
+    total_bytes = 0
+    try:
+        for fp in cache_dir.rglob("*"):
+            try:
+                if fp.is_file():
+                    total_bytes += int(fp.stat().st_size)
+                    count += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return {"count": count, "bytes": total_bytes}
+
+
+def _cleanup_empty_cache_subdirs(cache_dir: Path) -> None:
+    try:
+        dirs = [p for p in cache_dir.rglob("*") if p.is_dir()]
+        dirs.sort(key=lambda p: len(p.parts), reverse=True)
+        for d in dirs:
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def prune_media_cache(
+    *,
+    ttl_hours: float = 24.0,
+    max_bytes: int = 500 * 1024 * 1024,
+    max_files: int = 12,
+    min_age_sec: float = 300.0,
+    protected_paths: set[str] | None = None,
+) -> dict[str, int]:
+    """
+    Safely prune YoinkDL_cache:
+    - Never deletes files in protected_paths (e.g. CF_HDROP clipboard + last_downloaded_file)
+    - Never deletes files younger than min_age_sec
+    - Deletes expired files (age > ttl_hours * 3600) when ttl_hours > 0
+    - Enforces max_files and max_bytes by deleting oldest files (LRU by mtime)
+    - Silently skips locked files (PermissionError / OSError)
+    """
+    cache_dir = get_media_cache_dir(create=False)
+    if not cache_dir.is_dir():
+        return {"removed": 0, "freed_bytes": 0, "remaining_count": 0, "remaining_bytes": 0}
+
+    protected_norm = _normalize_protected_paths(protected_paths)
+    now = time.time()
+    ttl_sec = max(0.0, float(ttl_hours)) * 3600.0
+    min_age = max(0.0, float(min_age_sec))
+
+    entries: list[tuple[Path, float, int, bool]] = []
+    try:
+        for fp in cache_dir.rglob("*"):
+            try:
+                if not fp.is_file():
+                    continue
+                st = fp.stat()
+                mtime = float(st.st_mtime)
+                size = int(st.st_size)
+                is_prot = _is_path_protected(fp, protected_norm) or ((now - mtime) < min_age)
+                entries.append((fp, mtime, size, is_prot))
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+    removed = 0
+    freed_bytes = 0
+    kept: list[tuple[Path, float, int, bool]] = []
+
+    # Pass 1: TTL expiry
+    for fp, mtime, size, is_prot in entries:
+        if not is_prot and ttl_sec > 0 and (now - mtime) > ttl_sec:
+            try:
+                fp.unlink()
+                removed += 1
+                freed_bytes += size
+                continue
+            except OSError:
+                pass
+        kept.append((fp, mtime, size, is_prot))
+
+    # Pass 2: LRU eviction when over max_files or max_bytes
+    total_count = len(kept)
+    total_bytes = sum(item[2] for item in kept)
+    deletable = [item for item in kept if not item[3]]
+    deletable.sort(key=lambda item: item[1])  # oldest mtime first
+
+    for fp, _mtime, size, _is_prot in deletable:
+        if total_count <= max_files and total_bytes <= max_bytes:
+            break
+        try:
+            fp.unlink()
+            removed += 1
+            freed_bytes += size
+            total_count -= 1
+            total_bytes -= size
+        except OSError:
+            continue
+
+    _cleanup_empty_cache_subdirs(cache_dir)
+    return {
+        "removed": removed,
+        "freed_bytes": freed_bytes,
+        "remaining_count": max(0, total_count),
+        "remaining_bytes": max(0, total_bytes),
+    }
+
+
+def clear_media_cache(protected_paths: set[str] | None = None) -> dict[str, int]:
+    """Manually clear all unlocked files in YoinkDL_cache (respecting protected_paths if given)."""
+    cache_dir = get_media_cache_dir(create=False)
+    if not cache_dir.is_dir():
+        return {"removed": 0, "freed_bytes": 0, "remaining_count": 0, "remaining_bytes": 0}
+
+    protected_norm = _normalize_protected_paths(protected_paths)
+    removed = 0
+    freed_bytes = 0
+    remaining_count = 0
+    remaining_bytes = 0
+
+    try:
+        for fp in list(cache_dir.rglob("*")):
+            try:
+                if not fp.is_file():
+                    continue
+                size = int(fp.stat().st_size)
+                if _is_path_protected(fp, protected_norm):
+                    remaining_count += 1
+                    remaining_bytes += size
+                    continue
+                fp.unlink()
+                removed += 1
+                freed_bytes += size
+            except OSError:
+                try:
+                    if fp.is_file():
+                        remaining_count += 1
+                        remaining_bytes += int(fp.stat().st_size)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+    _cleanup_empty_cache_subdirs(cache_dir)
+    return {
+        "removed": removed,
+        "freed_bytes": freed_bytes,
+        "remaining_count": remaining_count,
+        "remaining_bytes": remaining_bytes,
+    }
+
+
+def move_cached_file_to_dir(src_path: str, dst_dir: str, allow_overwrite: bool = False) -> str:
+    """
+    Move a file (or gallery folder) from cache to dst_dir without overwriting existing files
+    unless allow_overwrite=True. Handles cross-drive moves via shutil.move.
+    """
+    src = Path(src_path)
+    if not src.exists():
+        raise FileNotFoundError(f"Cached file not found: {src_path}")
+
+    dst_root = Path(dst_dir)
+    dst_root.mkdir(parents=True, exist_ok=True)
+    target = dst_root / src.name
+
+    try:
+        if src.resolve(strict=False) == target.resolve(strict=False):
+            return str(target)
+    except OSError:
+        pass
+
+    if not allow_overwrite and target.exists():
+        idx = 1
+        while True:
+            if src.is_dir():
+                cand = dst_root / f"{src.name}_{idx}"
+            else:
+                cand = dst_root / f"{src.stem}_{idx}{src.suffix}"
+            if not cand.exists():
+                target = cand
+                break
+            idx += 1
+    elif allow_overwrite and target.exists():
+        try:
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        except OSError:
+            pass
+
+    shutil.move(str(src), str(target))
+    cache_dir = get_media_cache_dir(create=False)
+    if cache_dir.is_dir():
+        _cleanup_empty_cache_subdirs(cache_dir)
+    return str(target)
 
 
 def ensure_mp4_faststart_file(
@@ -2224,12 +2725,14 @@ def ensure_mp4_faststart_file(
     tmp_out = src.with_name(f"{stem}.{os.getpid()}_{threading.get_ident()}.temp.mp4")
     cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src)]
     if is_clip:
-        cmd.extend(["-map", "0:v"])
+        cmd.extend(["-map", "0:v?"])
         cmd.extend(["-an"] if mute_audio else ["-map", "0:a?"])
+        cmd.extend(["-map", "0:s?"])
         cmd.extend(["-map_metadata", "0", "-map_chapters", "-1", "-c", "copy", "-avoid_negative_ts", "make_zero"])
     else:
-        cmd.extend(["-c:v", "copy"])
-        cmd.extend(["-an"] if mute_audio else ["-c:a", "copy"])
+        cmd.extend(["-map", "0:v?"])
+        cmd.extend(["-an"] if mute_audio else ["-map", "0:a?"])
+        cmd.extend(["-map", "0:s?", "-c", "copy"])
     cmd.extend(["-movflags", "+faststart", str(tmp_out)])
 
     proc: subprocess.Popen | None = None

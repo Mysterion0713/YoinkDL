@@ -11,7 +11,7 @@
       <div class="brand">
         <img src="icons/icon48.png" alt="YoinkDL" class="logo">
         <div>
-          <div class="title">YoinkDL <span class="ver">v11.1</span></div>
+          <div class="title">YoinkDL <span class="ver">v11.2</span></div>
           <div class="subtitle">YouTube · TikTok · Suno · yt-dlp / gallery-dl</div>
         </div>
       </div>
@@ -34,6 +34,12 @@
         <button type="button" class="seg-btn" data-fmt="mp3">🎵 Аудіо (MP3)</button>
         <button type="button" class="seg-btn" data-fmt="m4a">🎵 Аудіо (M4A)</button>
       </div>
+
+      <label class="cache-toggle" for="cacheModeToggle" title="Завантажувати в тимчасовий кеш та автоматично копіювати файл у буфер (Ctrl+V)">
+        <input id="cacheModeToggle" type="checkbox">
+        <span class="cache-switch" aria-hidden="true"></span>
+        <span class="cache-label">⚡ У кеш (авто-буфер)</span>
+      </label>
 
       <div class="actions">
         <button id="downloadNowBtn" type="button" class="btn btn-primary">
@@ -76,6 +82,7 @@
           </svg>
           <span>В Telegram</span>
         </button>
+        <button id="saveToFolderBtn" type="button" class="btn btn-result-save hidden" title="Перенести файл із кешу до папки збереження">💾 Зберегти в папку</button>
       </div>
     </div>
   </div>

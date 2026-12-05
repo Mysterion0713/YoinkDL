@@ -28,7 +28,7 @@ class TestUpdaterLogic(unittest.TestCase):
             self.assertEqual(updater.extract_sha256_digest("invalid"), "")
             self.assertTrue(updater.verify_file_sha256(f, f"sha256:{good}"))
             self.assertFalse(updater.verify_file_sha256(f, f"sha256:{bad}"))
-            self.assertTrue(updater.verify_file_sha256(f, ""))
+            self.assertFalse(updater.verify_file_sha256(f, ""))
 
             parsed = updater.parse_github_release_payload(
                 {

@@ -85,6 +85,23 @@ from yoinkdl_shared import (  # noqa: F401
     SPEED_UNLIMITED,
     SUNO_BROWSER_UA,
     TEMP_FILE_REGEX,
+    add_media_stem,
+    check_download_sha256,
+    CACHE_DEFAULT_MAX_FILES,
+    CACHE_DEFAULT_MAX_MB,
+    CACHE_DEFAULT_MIN_AGE_SEC,
+    CACHE_DEFAULT_TTL_HOURS,
+    CACHE_TTL_OPTIONS,
+    cleanup_owned_temp_files,
+    clear_media_cache,
+    get_media_cache_dir,
+    get_media_cache_stats,
+    is_in_media_cache,
+    move_cached_file_to_dir,
+    prune_media_cache,
+    resolve_final_file,
+    resolve_external_mode,
+    update_history_filepath,
     TEMPLATE_AUTHOR_TITLE,
     TEMPLATE_DATE_TITLE,
     TEMPLATE_MAP,
@@ -168,6 +185,7 @@ from yoinkdl_win32 import (  # noqa: F401
     build_native_host_manifest_dict,
     cleanup_orphan_temp_files,
     get_browser_extension_dir,
+    get_clipboard_hdrop_paths,
     get_native_host_manifest_path,
     get_native_host_registration_status,
     register_native_host_hkcu,
@@ -241,6 +259,7 @@ class YoinkEngine:
 
         # Конфігурація та історія
         self.config: dict[str, Any] = get_default_config()
+        self._history_lock = threading.RLock()
         self.history_items: list[dict[str, Any]] = []
         self.load_config()
         self.load_history()
@@ -303,6 +322,8 @@ class YoinkEngine:
         self._last_download_err_badge = ""
         self._last_progress_emit_ts = 0.0
         self._latest_update_info: ReleaseUpdateInfo | None = None
+        self._cache_stop_event = threading.Event()
+        self._start_cache_maintenance_loop()
 
     # ------------------------------------------------------------------
     # Події та логування
@@ -380,18 +401,144 @@ class YoinkEngine:
         self._emit("queue_updated", {"items": [it.to_ui_dict() for it in self.download_queue]})
 
     def _emit_history(self) -> None:
-        self._emit("history_updated", {"items": list(self.history_items)})
+        self._emit("history_updated", {"items": self.get_history()})
+
+    def _emit_cache_stats(self) -> dict[str, int]:
+        stats = self.get_cache_stats()
+        self._emit("cache_stats", stats)
+        return stats
+
+    def _start_cache_maintenance_loop(self) -> None:
+        """4-level auto-cleanup triggers #1 (2s after startup) and #3 (every 30 min)."""
+        def _loop() -> None:
+            if self._cache_stop_event.wait(2.0):
+                return
+            self._prune_cache_safe()
+            while not self._cache_stop_event.wait(1800.0):
+                self._prune_cache_safe()
+
+        threading.Thread(target=_loop, name="YoinkCacheMaintenance", daemon=True).start()
+
+    def _get_cache_protected_paths(self, extra: str | None = None) -> set[str]:
+        protected = get_clipboard_hdrop_paths()
+        if self.last_downloaded_file:
+            protected.add(self.last_downloaded_file)
+        if extra:
+            protected.add(extra)
+        return protected
+
+    def _prune_cache_safe(self, extra_protected: str | None = None) -> dict[str, int]:
+        try:
+            ttl_raw = self.config.get("cache_ttl_hours", CACHE_DEFAULT_TTL_HOURS)
+            ttl_h = int(ttl_raw) if isinstance(ttl_raw, (int, float)) and not isinstance(ttl_raw, bool) else CACHE_DEFAULT_TTL_HOURS
+            max_mb_raw = self.config.get("cache_max_mb", CACHE_DEFAULT_MAX_MB)
+            max_mb = int(max_mb_raw) if isinstance(max_mb_raw, (int, float)) and not isinstance(max_mb_raw, bool) else CACHE_DEFAULT_MAX_MB
+            res = prune_media_cache(
+                ttl_hours=float(max(0, ttl_h)),
+                max_bytes=max(50, max_mb) * 1024 * 1024,
+                max_files=CACHE_DEFAULT_MAX_FILES,
+                min_age_sec=CACHE_DEFAULT_MIN_AGE_SEC,
+                protected_paths=self._get_cache_protected_paths(extra_protected),
+            )
+            if int(res.get("removed", 0)) > 0:
+                self._debug_log(
+                    "CACHE_PRUNE",
+                    f"Видалено з кешу: {res['removed']} файл(ів), звільнено {format_archive_size(res['freed_bytes'])}",
+                )
+                self._emit_history()
+            self._emit_cache_stats()
+            return res
+        except Exception as exc:
+            self._debug_log("CACHE_ERR", f"Помилка очищення кешу: {exc}")
+            return {"removed": 0, "freed_bytes": 0, "remaining_count": 0, "remaining_bytes": 0}
+
+    def _handle_post_download_cache(
+        self,
+        final_file: str | None,
+        auto_copy_enabled: bool,
+        *,
+        already_dl: bool = False,
+        allow_auto_copy: bool = True,
+    ) -> None:
+        """Handle clipboard auto-copy and trigger #2 cache prune after download completes."""
+        in_cache = is_in_media_cache(final_file)
+        if allow_auto_copy and final_file and os.path.isfile(final_file) and not already_dl:
+            if in_cache and bool(self.config.get("cache_auto_copy", True)):
+                if copy_file_to_clipboard_cf_hdrop(final_file):
+                    self._log("📋 Файл у кеші скопійовано в буфер — тисніть Ctrl+V у Telegram")
+            elif auto_copy_enabled:
+                if copy_file_to_clipboard_cf_hdrop(final_file):
+                    self._log(f"📋 Автокопіювання: «{Path(final_file).name}» у буфері обміну")
+        if in_cache:
+            self._prune_cache_safe(extra_protected=final_file)
+
+    def get_cache_stats(self) -> dict[str, int]:
+        return get_media_cache_stats()
+
+    def clear_cache(self) -> dict[str, Any]:
+        res = clear_media_cache(protected_paths=None)
+        if self.last_downloaded_file and is_in_media_cache(self.last_downloaded_file) and not os.path.exists(self.last_downloaded_file):
+            self._disable_post_download()
+        stats = self._emit_cache_stats()
+        self._emit_history()
+        removed = int(res.get("removed", 0))
+        freed = int(res.get("freed_bytes", 0))
+        if removed > 0:
+            self._set_status(f"Кеш очищено ({removed} файл(ів), {format_archive_size(freed)}).", "success")
+            self._log(f"🧹 Кеш очищено вручну: {removed} файл(ів), звільнено {format_archive_size(freed)}")
+        else:
+            self._set_status("Кеш уже порожній.", "muted")
+        return {"ok": True, **res, "cache_stats": stats}
+
+    def save_cached_file_to_folder(self, filepath: str | None = None) -> dict[str, Any]:
+        target = str(filepath or self.last_downloaded_file or "").strip()
+        if not target or not os.path.exists(target):
+            self._set_status("Файл у кеші вже відсутній.", "warning")
+            return {"ok": False, "error": "Файл у кеші не знайдено."}
+        dst_dir = str(self.config.get("output_dir") or get_default_downloads_dir()).strip()
+        allow_ow = bool(self.config.get("overwrite", False))
+        try:
+            new_path = move_cached_file_to_dir(target, dst_dir, allow_overwrite=allow_ow)
+        except Exception as exc:
+            self._set_status(f"Не вдалося зберегти файл у папку: {exc}", "danger")
+            return {"ok": False, "error": str(exc)}
+
+        if self.last_downloaded_file:
+            try:
+                if os.path.normcase(os.path.abspath(self.last_downloaded_file)) == os.path.normcase(os.path.abspath(target)):
+                    self._enable_post_download(new_path)
+            except Exception:
+                pass
+
+        with self._history_lock:
+            self.history_items = update_history_filepath(target, new_path)
+        self._emit_history()
+        stats = self._emit_cache_stats()
+        self._set_status(f"Збережено в папку: {Path(new_path).name}", "success")
+        self._log(f"💾 Перенесено з кешу в папку: {new_path}")
+        return {
+            "ok": True,
+            "filepath": new_path,
+            "filename": Path(new_path).name,
+            "cache_stats": stats,
+            "last_downloaded_in_cache": is_in_media_cache(self.last_downloaded_file),
+        }
 
     def _enable_post_download(self, filepath: str) -> None:
         self.last_downloaded_file = filepath
         self._emit(
             "post_download",
-            {"enabled": True, "filepath": filepath, "filename": Path(filepath).name},
+            {
+                "enabled": True,
+                "filepath": filepath,
+                "filename": Path(filepath).name,
+                "in_cache": is_in_media_cache(filepath),
+            },
         )
 
     def _disable_post_download(self) -> None:
         self.last_downloaded_file = None
-        self._emit("post_download", {"enabled": False, "filepath": "", "filename": ""})
+        self._emit("post_download", {"enabled": False, "filepath": "", "filename": "", "in_cache": False})
 
     # ------------------------------------------------------------------
     # Конфігурація (config.json) та Історія (history.json)
@@ -440,29 +587,34 @@ class YoinkEngine:
         return dict(self.config)
 
     def load_history(self) -> list[dict[str, Any]]:
-        hist_path = get_history_path()
-        if not hist_path.is_file():
-            self.history_items = []
-            return []
-        try:
-            raw = json.loads(hist_path.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                self.history_items = [x for x in raw if isinstance(x, dict)][:MAX_HISTORY_ITEMS]
-        except Exception:
-            self.history_items = []
-        return list(self.history_items)
+        with self._history_lock:
+            hist_path = get_history_path()
+            if not hist_path.is_file():
+                self.history_items = []
+                return []
+            try:
+                raw = json.loads(hist_path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    self.history_items = [x for x in raw if isinstance(x, dict)][:MAX_HISTORY_ITEMS]
+            except Exception as exc:
+                # Тимчасова помилка читання не повинна стирати вже завантажену історію
+                self._debug_log("HISTORY_ERR", f"Помилка читання history.json: {exc}")
+            return list(self.history_items)
 
     def save_history(self) -> None:
-        try:
+        with self._history_lock:
             hist_path = get_history_path()
-            tmp_h = hist_path.with_suffix(".tmp")
-            tmp_h.write_text(
-                json.dumps(self.history_items[:MAX_HISTORY_ITEMS], ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            safe_atomic_replace(tmp_h, hist_path)
-        except Exception:
-            pass
+            tmp_h = hist_path.with_name(f"{hist_path.stem}.{os.getpid()}_{threading.get_ident()}.tmp")
+            try:
+                tmp_h.write_text(
+                    json.dumps(self.history_items[:MAX_HISTORY_ITEMS], ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                safe_atomic_replace(tmp_h, hist_path)
+            except Exception as exc:
+                self._debug_log("HISTORY_ERR", f"Не вдалося зберегти history.json: {exc}")
+            finally:
+                tmp_h.unlink(missing_ok=True)
 
     def add_to_history(self, title: str, url: str, fmt_badge: str, filepath: str | None) -> None:
         entry = {
@@ -472,15 +624,30 @@ class YoinkEngine:
             "format": fmt_badge,
             "filepath": filepath or "",
         }
-        self.history_items = [e for e in self.history_items if e.get("url") != url]
-        self.history_items.insert(0, entry)
-        self.history_items = self.history_items[:MAX_HISTORY_ITEMS]
-        self.save_history()
+        with self._history_lock:
+            self.load_history()  # записи, додані yoinkdl_host.exe
+            self.history_items = [e for e in self.history_items if e.get("url") != url]
+            self.history_items.insert(0, entry)
+            self.history_items = self.history_items[:MAX_HISTORY_ITEMS]
+            self.save_history()
         self._emit_history()
 
+    def get_history(self) -> list[dict[str, Any]]:
+        with self._history_lock:
+            raw_items = list(self.history_items)
+        enriched: list[dict[str, Any]] = []
+        for it in raw_items:
+            row = dict(it)
+            fp = str(row.get("filepath") or "").strip()
+            row["in_cache"] = is_in_media_cache(fp)
+            row["file_exists"] = bool(fp and os.path.exists(fp))
+            enriched.append(row)
+        return enriched
+
     def clear_history(self) -> list[dict[str, Any]]:
-        self.history_items = []
-        self.save_history()
+        with self._history_lock:
+            self.history_items = []
+            self.save_history()
         self._emit_history()
         return []
 
@@ -492,11 +659,14 @@ class YoinkEngine:
             "github_repo_url": GITHUB_REPO_URL,
             "winget_ffmpeg_cmd": WINGET_FFMPEG_CMD,
             "config": dict(self.config),
-            "history": list(self.history_items),
+            "history": self.get_history(),
             "queue": [it.to_ui_dict() for it in self.download_queue],
             "ffmpeg": self._get_ffmpeg_status_dict(),
             "native_host": self.get_native_host_status(),
             "last_downloaded_file": self.last_downloaded_file or "",
+            "last_downloaded_in_cache": is_in_media_cache(self.last_downloaded_file),
+            "cache_stats": self.get_cache_stats(),
+            "cache_dir": str(get_media_cache_dir(create=False)),
             "update_info": self._release_info_to_dict(self._latest_update_info) if self._latest_update_info else None,
             "is_frozen": bool(getattr(sys, "frozen", False)),
             "options": {
@@ -511,6 +681,7 @@ class YoinkEngine:
                 "templates": TEMPLATE_OPTIONS,
                 "speeds": SPEED_OPTIONS,
                 "parallels": PARALLEL_OPTIONS,
+                "cache_ttl_options": list(CACHE_TTL_OPTIONS),
             },
         }
 
@@ -674,6 +845,9 @@ class YoinkEngine:
                         if total > 0:
                             pct = min(100.0, (downloaded / total) * 100.0)
                             self._emit_progress(pct, stats=f"{pct:.0f}%")
+            if total > 0 and downloaded != total:
+                raise RuntimeError(f"завантаження обірвалося ({downloaded} з {total} байт)")
+            check_download_sha256(tmp_path, YTDLP_RELEASE_URL, self._log)
             safe_atomic_replace(tmp_path, target)
             self._impersonate_chrome_supported = None
             return True, f"yt-dlp.exe завантажено: {target}"
@@ -688,6 +862,9 @@ class YoinkEngine:
         with self._proc_lock:
             self.current_process = proc
             self.active_processes.add(proc)
+        # Процес, запущений уже після натискання «Скасувати», одразу зупиняється
+        if self.is_downloading and self.cancel_event.is_set():
+            kill_process_tree(proc, non_blocking=True)
 
     def _unregister_proc(self, proc: subprocess.Popen) -> None:
         with self._proc_lock:
@@ -787,25 +964,11 @@ class YoinkEngine:
         except OSError:
             pass
 
-    def _cleanup_temp_files(self, output_dir: str, pre_existing_files: set[str], start_time: float) -> None:
-        try:
-            current_files = os.listdir(output_dir)
-        except OSError:
-            return
-        for fname in current_files:
-            fpath = Path(output_dir) / fname
-            if not fpath.is_file():
-                continue
-            is_new = fname not in pre_existing_files
-            is_temp_pattern = bool(TEMP_FILE_REGEX.search(fname))
-            if is_new and is_temp_pattern:
-                fpath.unlink(missing_ok=True)
-            elif is_temp_pattern:
-                try:
-                    if fpath.stat().st_mtime >= start_time - 2.0:
-                        fpath.unlink(missing_ok=True)
-                except OSError:
-                    pass
+    def _cleanup_temp_files(
+        self, output_dir: str, pre_existing_files: set[str], start_time: float, stems: set[str] | tuple[str, ...] = ()
+    ) -> None:
+        """Тимчасові файли одного завдання: за його назвами та власним потоком, без файлів інших воркерів."""
+        cleanup_owned_temp_files(output_dir, pre_existing_files, start_time, stems)
 
     def _cleanup_session_junk(self, extra_dir: str | None = None, preserve_active_preview: bool = False) -> None:
         if preserve_active_preview:
@@ -826,22 +989,9 @@ class YoinkEngine:
             dirs_to_scan.add(cur_dir)
 
         for d in dirs_to_scan:
-            if not d or not os.path.isdir(d):
-                continue
-            try:
-                for fname in os.listdir(d):
-                    if not TEMP_FILE_REGEX.search(fname):
-                        continue
-                    fpath = Path(d) / fname
-                    if not fpath.is_file():
-                        continue
-                    try:
-                        if fpath.stat().st_mtime >= self._session_start_time - 2.0:
-                            fpath.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            except OSError:
-                pass
+            if d and os.path.isdir(d):
+                # Лише файли з PID цього процесу; чужі .webp / .part не чіпаються
+                cleanup_owned_temp_files(d, set(), self._session_start_time, pid=os.getpid())
 
     def full_reset(self, clear_url: bool = True) -> None:
         self._inspect_req_id += 1
@@ -2003,7 +2153,11 @@ class YoinkEngine:
         if not title and isinstance(self.last_preview_info, dict) and self._last_inspected_url == url:
             title = str(self.last_preview_info.get("title") or "")
 
-        out_dir = str(payload.get("output_dir") or self.config.get("output_dir") or get_default_downloads_dir()).strip()
+        save_to_cache = bool(payload.get("save_to_cache", self.config.get("save_to_cache", False)))
+        if save_to_cache:
+            out_dir = str(get_media_cache_dir(create=True))
+        else:
+            out_dir = str(payload.get("output_dir") or self.config.get("output_dir") or get_default_downloads_dir()).strip()
         return QueueItem(
             item_id=self._queue_id_counter,
             url=url,
@@ -2156,16 +2310,7 @@ class YoinkEngine:
                 it.status = QUEUE_WAITING
         self._emit_queue()
 
-        self.is_downloading = False
-        self._emit_busy()
-        self._emit_progress(0.0, indeterminate=False, stats="Скасовано", force=True)
-        self._set_status("Скасовано. Тимчасові файли видалено.", "warning")
-
-        def _late_clean() -> None:
-            time.sleep(0.5)
-            self._cleanup_session_junk(preserve_active_preview=True)
-
-        threading.Thread(target=_late_clean, daemon=True).start()
+        # is_downloading скидає лише _finish_download, коли воркер справді завершився
         return {"ok": True}
 
     def _build_ytdlp_command(
@@ -2267,7 +2412,7 @@ class YoinkEngine:
                         self._emit_queue()
                         last_success, last_msg, last_already_exists = ok, msg, already_ex
                 finally:
-                    executor.shutdown(wait=False, cancel_futures=True)
+                    executor.shutdown(wait=True, cancel_futures=True)
         except Exception as exc:
             self._debug_log("DOWNLOAD_EXC", f"Неочікуваний збій воркера: {traceback.format_exc()}")
             last_success = False
@@ -2293,9 +2438,10 @@ class YoinkEngine:
         error_badge: str = "",
     ) -> None:
         was_cancelled = self.cancel_requested or self.cancel_event.is_set()
+        # Спочатку прибирання, потім дозвіл на новий запуск
+        self._cleanup_session_junk(preserve_active_preview=True)
         self.is_downloading = False
         self._emit_busy()
-        self._cleanup_session_junk(preserve_active_preview=True)
         self._debug_log("DOWNLOAD", f"Завершено (success={success}, cancelled={was_cancelled}, exists={already_exists}, warning={bool(warning_detail)})")
 
         if was_cancelled:
@@ -2647,9 +2793,7 @@ class YoinkEngine:
                 safe_atomic_replace(tmp_out, out_path)
                 final_str = str(out_path)
                 self._enable_post_download(final_str)
-                if auto_copy_enabled:
-                    copy_file_to_clipboard_cf_hdrop(final_str)
-                    self._log(f"📋 Автокопіювання: «{out_path.name}» у буфері обміну")
+                self._handle_post_download_cache(final_str, auto_copy_enabled)
                 self.add_to_history(out_path.stem, str(src_path), f"Локальний · {format_task_badge(task)}", final_str)
                 self._log(f"✓ Збережено: {out_path.name} ({out_path.stat().st_size / (1024 * 1024):.2f} МБ) · оригінал недоторканий")
                 return True, f"Локальний файл оброблено: {out_path.name}", False
@@ -2819,8 +2963,7 @@ class YoinkEngine:
                 final_file = sanitize_clean_filename(final_file, allow_overwrite=task.allow_overwrite)
 
             self._enable_post_download(final_file)
-            if auto_copy_enabled:
-                copy_file_to_clipboard_cf_hdrop(final_file)
+            self._handle_post_download_cache(final_file, auto_copy_enabled)
             self.add_to_history(title, task.url, f"Suno · {eff_aq}" if audio_only else "Suno · MP4", final_file)
             self._log(f"Файл (Suno): {Path(final_file).name}")
             return True, "Трек Suno завантажено успішно!", False
@@ -2899,13 +3042,13 @@ class YoinkEngine:
             primary = str(moved[0])
             self._enable_post_download(primary)
             if len(moved) == 1:
-                if auto_copy_enabled:
-                    copy_file_to_clipboard_cf_hdrop(primary)
+                self._handle_post_download_cache(primary, auto_copy_enabled)
                 self.add_to_history(moved[0].stem, task.url, "🖼 Зображення", primary)
                 self._log(f"✓ Збережено зображення: {moved[0].name}")
                 return True, f"Зображення збережено: {moved[0].name}", False
 
             assert created_sub is not None
+            self._handle_post_download_cache(primary, auto_copy_enabled, allow_auto_copy=False)
             self.add_to_history(f"{created_sub.name} ({len(moved)} фото)", task.url, f"🖼 Галерея ({len(moved)})", primary)
             self._log(f"✓ Збережено {len(moved)} фото в підпапку: {created_sub}")
             return True, f"Галерею збережено ({len(moved)} фото) у папку «{created_sub.name}»!", False
@@ -2943,6 +3086,7 @@ class YoinkEngine:
             pre_existing = set()
         start_time = time.time()
         audio_only = is_audio_mode(task.mode)
+        task_stems: set[str] = set()
 
         self._emit_progress(0.0, indeterminate=True, stats="...", force=True)
         self._set_status("Підготовка плейлиста..." if task.allow_playlist else "Отримання інформації про відео...", "text")
@@ -3024,6 +3168,7 @@ class YoinkEngine:
                         tgt = line.split("|", 1)[1].strip()
                         if tgt:
                             st["detected_filepath"] = tgt
+                            add_media_stem(task_stems, tgt)
                             stem_t = re.sub(r"\.f\d+$", "", Path(tgt).stem)
                             if stem_t:
                                 st["detected_title"] = stem_t
@@ -3042,6 +3187,7 @@ class YoinkEngine:
                         fin = line.split("|", 1)[1].strip()
                         if fin:
                             st["detected_filepath"] = fin
+                            add_media_stem(task_stems, fin)
                             st["detected_title"] = Path(fin).stem
                         continue
 
@@ -3067,6 +3213,7 @@ class YoinkEngine:
                     elif "[download] Destination:" in line:
                         dest = line.split("Destination:", 1)[1].strip()
                         st["detected_filepath"] = dest
+                        add_media_stem(task_stems, dest)
                         st["detected_title"] = re.sub(r"\.f\d+$", "", Path(dest).stem)
                     if line.startswith("ERROR:"):
                         st["last_error_line"] = line
@@ -3094,11 +3241,10 @@ class YoinkEngine:
             return False, str(att["launch_error"]), False
         if self.cancel_requested or self.cancel_event.is_set():
             time.sleep(0.25)
-            self._cleanup_temp_files(task.output_dir, pre_existing, start_time)
+            self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
             return False, "Скасовано. Тимчасові файли видалено.", False
 
         rc = int(att["return_code"])
-        early_exists = bool(att["early_exists_abort"])
         already_dl = bool(att["already_downloaded"])
         cookie_locked = bool(att["chrome_cookie_locked"])
         det_file = att["detected_filepath"]
@@ -3117,17 +3263,16 @@ class YoinkEngine:
             self._log(
                 f"⚠ [FFmpeg] Помилка апаратного кодера {section_hw_enc} при точній обрізці — повтор на CPU (libx264)..."
             )
-            self._cleanup_temp_files(task.output_dir, pre_existing, start_time)
+            self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
             section_hw_enc = None
             att_cpu = _run_attempt(embed_thumb=True, hw_enc=None)
             if att_cpu["launch_error"]:
                 return False, str(att_cpu["launch_error"]), False
             if self.cancel_requested or self.cancel_event.is_set():
                 time.sleep(0.25)
-                self._cleanup_temp_files(task.output_dir, pre_existing, start_time)
+                self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
                 return False, "Скасовано. Тимчасові файли видалено.", False
             rc = int(att_cpu["return_code"])
-            early_exists = bool(att_cpu["early_exists_abort"])
             already_dl = bool(att_cpu["already_downloaded"])
             cookie_locked = bool(att_cpu["chrome_cookie_locked"])
             det_file = att_cpu["detected_filepath"]
@@ -3137,7 +3282,7 @@ class YoinkEngine:
 
         # Обробка Preprocessing: Conversion failed! (v9.1)
         if rc != 0 and is_preprocessing_conversion_error(err_combined):
-            assembled = self._resolve_fresh_assembled_file(task.output_dir, pre_existing, det_file, start_time)
+            assembled = self._resolve_fresh_assembled_file(task.output_dir, pre_existing, det_file, start_time, task_stems)
             if assembled:
                 self._log(f"⚠ Помилка обкладинки, але файл успішно зібрано: {Path(assembled).name}")
                 self._last_download_warning = f"Preprocessing (код {rc})"
@@ -3145,15 +3290,14 @@ class YoinkEngine:
                 rc = 0
             else:
                 self._log("↻ Preprocessing: Conversion failed! Повтор без обкладинки...")
-                self._cleanup_temp_files(task.output_dir, pre_existing, start_time)
+                self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
                 att2 = _run_attempt(embed_thumb=False, hw_enc=section_hw_enc)
                 if att2["launch_error"]:
                     return False, str(att2["launch_error"]), False
                 if self.cancel_requested or self.cancel_event.is_set():
-                    self._cleanup_temp_files(task.output_dir, pre_existing, start_time)
+                    self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
                     return False, "Скасовано.", False
                 rc = int(att2["return_code"])
-                early_exists = bool(att2["early_exists_abort"])
                 already_dl = bool(att2["already_downloaded"])
                 cookie_locked = bool(att2["chrome_cookie_locked"])
                 det_file = att2["detected_filepath"]
@@ -3163,18 +3307,17 @@ class YoinkEngine:
                 if rc == 0:
                     self._last_download_warning = "обкладинку пропущено"
                 elif is_preprocessing_conversion_error(err_combined):
-                    assembled2 = self._resolve_fresh_assembled_file(task.output_dir, pre_existing, det_file, start_time)
+                    assembled2 = self._resolve_fresh_assembled_file(task.output_dir, pre_existing, det_file, start_time, task_stems)
                     if assembled2:
                         self._last_download_warning = f"Preprocessing (код {rc})"
                         det_file = assembled2
                         rc = 0
 
         if rc == 0:
-            if early_exists:
-                self._cleanup_temp_files(task.output_dir, pre_existing, start_time)
+            self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
             final_file = (
                 det_file if (already_dl and det_file and os.path.isfile(det_file))
-                else self._resolve_final_file(task.output_dir, pre_existing, det_file, start_time)
+                else self._resolve_final_file(task.output_dir, pre_existing, det_file, start_time, task_stems)
             )
             if final_file and os.path.isfile(final_file) and not self.cancel_requested and not already_dl and self.ffmpeg_path:
                 if task.clip_enabled and not audio_only and task.clip_output_mode == CLIP_OUT_GIF:
@@ -3194,15 +3337,14 @@ class YoinkEngine:
             if final_file and os.path.isfile(final_file):
                 det_title = det_title or Path(final_file).stem
                 self._enable_post_download(final_file)
-                if auto_copy_enabled and not already_dl:
-                    copy_file_to_clipboard_cf_hdrop(final_file)
-                    self._log(f"📋 Автокопіювання: «{Path(final_file).name}» у буфері обміну")
+                self._handle_post_download_cache(final_file, auto_copy_enabled, already_dl=already_dl)
             if not already_dl:
                 self.add_to_history(det_title or task.url, task.url, format_task_badge(task), final_file)
             if already_dl and not task.allow_overwrite:
                 return True, "Файл уже існує в папці (увімкніть «Перезаписувати існуючі», щоб завантажити знову)", True
             return True, "Завантаження завершено успішно!", False
 
+        self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
         err_combined = "\n".join(recent_out)
         self._last_download_err_badge = summarize_ytdlp_error_badge(err_combined, return_code=rc, chrome_cookie_locked=cookie_locked)
         if cookie_locked:
@@ -3377,39 +3519,16 @@ class YoinkEngine:
             tmp_out.unlink(missing_ok=True)
 
     def _resolve_final_file(
-        self, output_dir: str, pre_existing: set[str], detected_filepath: str | None, start_time: float
+        self, output_dir: str, pre_existing: set[str], detected_filepath: str | None, start_time: float,
+        allowed_stems: set[str] | tuple[str, ...] = (),
     ) -> str | None:
-        if detected_filepath and os.path.isfile(detected_filepath):
-            return detected_filepath
-        if detected_filepath:
-            base = Path(detected_filepath)
-            sc = re.sub(r"\.f\d+$", "", base.stem)
-            for ext in (".mp4", ".mp3", ".m4a", ".gif", ".mkv", ".webm"):
-                cand = base.with_name(sc + ext)
-                if cand.is_file():
-                    return str(cand)
-        try:
-            cands: list[tuple[float, str]] = []
-            for fn in os.listdir(output_dir):
-                if TEMP_FILE_REGEX.search(fn):
-                    continue
-                fp = Path(output_dir) / fn
-                if not fp.is_file():
-                    continue
-                mt = fp.stat().st_mtime
-                if fn not in pre_existing or mt >= start_time - 2.0:
-                    cands.append((mt, str(fp)))
-            if cands:
-                cands.sort(reverse=True)
-                return cands[0][1]
-        except OSError:
-            pass
-        return None
+        return resolve_final_file(output_dir, pre_existing, detected_filepath, start_time, allowed_stems)
 
     def _resolve_fresh_assembled_file(
-        self, output_dir: str, pre_existing: set[str], detected_filepath: str | None, start_time: float
+        self, output_dir: str, pre_existing: set[str], detected_filepath: str | None, start_time: float,
+        allowed_stems: set[str] | tuple[str, ...] = (),
     ) -> str | None:
-        cand = self._resolve_final_file(output_dir, pre_existing, detected_filepath, start_time)
+        cand = self._resolve_final_file(output_dir, pre_existing, detected_filepath, start_time, allowed_stems)
         if not cand or not os.path.isfile(cand):
             return None
         cand_p = Path(cand)
@@ -3687,6 +3806,10 @@ class YoinkEngine:
             stage_dir = tmp_root / f"yoinkdl_update_stage_{safe_ver}"
             bat_path = tmp_root / "yoinkdl_apply_update.bat"
             try:
+                if not info.asset_sha256:
+                    raise ValueError(
+                        "GitHub не надав SHA-256 для архіву оновлення. Завантажте реліз вручну зі сторінки Releases."
+                    )
                 part_path.unlink(missing_ok=True)
                 req = urllib.request.Request(info.asset_url, headers={"User-Agent": f"YoinkDL/{APP_VERSION}"})
                 downloaded = 0
@@ -3718,11 +3841,10 @@ class YoinkEngine:
                 zip_path.unlink(missing_ok=True)
                 part_path.rename(zip_path)
 
-                if info.asset_sha256:
-                    self._emit("update_progress", {"fraction": 0.93, "text": "Перевірка SHA-256 цілісності архіву...", "done": False, "error": "", "cancelled": False})
-                    if not verify_file_sha256(zip_path, info.asset_sha256):
-                        zip_path.unlink(missing_ok=True)
-                        raise ValueError("Помилка цілісності SHA-256: контрольна сума архіву оновлення не збігається з GitHub.")
+                self._emit("update_progress", {"fraction": 0.93, "text": "Перевірка SHA-256 цілісності архіву...", "done": False, "error": "", "cancelled": False})
+                if not verify_file_sha256(zip_path, info.asset_sha256):
+                    zip_path.unlink(missing_ok=True)
+                    raise ValueError("Помилка цілісності SHA-256: контрольна сума архіву оновлення не збігається з GitHub.")
 
                 self._emit("update_progress", {"fraction": 0.95, "text": "Перевірка цілісності ZIP та розпакування...", "done": False, "error": "", "cancelled": False})
                 app_dir = get_app_dir()
@@ -3752,6 +3874,7 @@ class YoinkEngine:
 
     def shutdown_all(self) -> None:
         self._closing = True
+        self._cache_stop_event.set()
         self._inspect_req_id += 1
         self._filmstrip_gen_id += 1
         self._thumb_req_id += 1
@@ -3764,3 +3887,21 @@ class YoinkEngine:
         for p in procs:
             kill_process_tree(p, non_blocking=False)
         self._cleanup_session_junk()
+        # Trigger #4: shutdown cache cleanup (respecting current CF_HDROP clipboard)
+        try:
+            ttl_raw = self.config.get("cache_ttl_hours", CACHE_DEFAULT_TTL_HOURS)
+            ttl_h = int(ttl_raw) if isinstance(ttl_raw, (int, float)) and not isinstance(ttl_raw, bool) else CACHE_DEFAULT_TTL_HOURS
+            if ttl_h == 0:
+                clear_media_cache(protected_paths=get_clipboard_hdrop_paths())
+            else:
+                max_mb_raw = self.config.get("cache_max_mb", CACHE_DEFAULT_MAX_MB)
+                max_mb = int(max_mb_raw) if isinstance(max_mb_raw, (int, float)) and not isinstance(max_mb_raw, bool) else CACHE_DEFAULT_MAX_MB
+                prune_media_cache(
+                    ttl_hours=float(ttl_h),
+                    max_bytes=max(50, max_mb) * 1024 * 1024,
+                    max_files=CACHE_DEFAULT_MAX_FILES,
+                    min_age_sec=CACHE_DEFAULT_MIN_AGE_SEC,
+                    protected_paths=get_clipboard_hdrop_paths(),
+                )
+        except Exception:
+            pass

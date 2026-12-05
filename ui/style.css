@@ -896,6 +896,19 @@ input, textarea, .log-pane, .changelog-box, code {
   white-space: nowrap;
 }
 
+.advanced-cache-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+.adv-cache-ttl {
+  min-width: 175px;
+}
+
 .advanced-footer {
   display: flex;
   align-items: center;
@@ -1249,6 +1262,53 @@ input, textarea, .log-pane, .changelog-box, code {
   gap: 7px;
   flex-wrap: wrap;
   margin-bottom: 12px;
+}
+
+.save-target-seg {
+  flex-shrink: 0;
+}
+
+.output-dir-input.cache-dimmed {
+  opacity: 0.58;
+  color: var(--text-muted);
+  background: rgba(15, 17, 23, 0.55);
+  border-style: dashed;
+  cursor: default;
+}
+
+.cache-inline-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-icon-only {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+.chip-cache {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.38);
+  color: #FCD34D;
+}
+
+.btn-save-cache {
+  border-color: rgba(99, 102, 241, 0.48);
+  color: #C7D2FE;
+}
+.btn-save-cache:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: rgba(99, 102, 241, 0.18);
+  color: #fff;
+}
+
+.history-cache-pruned {
+  font-size: 11.2px;
+  color: var(--text-muted);
+  font-style: italic;
+  opacity: 0.78;
 }
 
 .divider-v {

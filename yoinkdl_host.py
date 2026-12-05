@@ -1,5 +1,5 @@
 """
-YoinkDL v11.1 — Легкий автономний Native Messaging Host (com.yoinkdl.host) для Chrome / Opera / Opera GX / Edge.
+YoinkDL v11.2 — Легкий автономний Native Messaging Host (com.yoinkdl.host) для Chrome / Opera / Opera GX / Edge.
 ВАЖЛИВО: Використовує ВИКЛЮЧНО стандартну бібліотеку Python та yoinkdl_shared.py
 (0 імпортів tkinter / customtkinter / webview / PIL), щоб холодний старт займав < 0.1 с.
 """
@@ -33,6 +33,10 @@ from yoinkdl_shared import (
     AUDIO_Q_M4A,
     AUDIO_Q_MP3_192,
     AUDIO_Q_MP3_320,
+    CACHE_DEFAULT_MAX_FILES,
+    CACHE_DEFAULT_MAX_MB,
+    CACHE_DEFAULT_MIN_AGE_SEC,
+    CACHE_DEFAULT_TTL_HOURS,
     COOKIES_NONE,
     CREATE_NEW_PROCESS_GROUP,
     CREATE_NO_WINDOW,
@@ -50,7 +54,9 @@ from yoinkdl_shared import (
     SPEED_MAP,
     SPEED_UNLIMITED,
     SUNO_BROWSER_UA,
-    TEMP_FILE_REGEX,
+    add_media_stem,
+    cleanup_owned_temp_files,
+    resolve_final_file,
     TEMPLATE_AUTHOR_TITLE,
     TEMPLATE_DATE_TITLE,
     TEMPLATE_MAP,
@@ -72,17 +78,22 @@ from yoinkdl_shared import (
     get_app_dir,
     get_default_downloads_dir,
     get_ipc_runtime_path,
+    get_media_cache_dir,
     is_direct_gallery_url,
     is_suno_url,
     kill_process_tree,
     load_config_file,
     make_utf8_env,
+    move_cached_file_to_dir,
     prepend_app_dir_to_path,
+    prune_media_cache,
     resolve_cookies_browser_arg,
     safe_atomic_replace,
     sanitize_clean_filename,
     should_fallback_to_gallery_dl,
+    update_history_filepath,
 )
+from yoinkdl_win32 import get_clipboard_hdrop_paths
 
 _STDOUT_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
@@ -219,11 +230,14 @@ class StandaloneDownloadManager:
         self.active_output_dir: str = ""
         self.active_pre_files: set[str] = set()
         self.active_start_time: float = 0.0
+        self.active_stems: set[str] = set()
         self._impersonate_supported: bool | None = None
 
     def register_proc(self, proc: subprocess.Popen) -> None:
         with self._lock:
             self.active_procs.add(proc)
+        if self.cancel_event.is_set():
+            kill_process_tree(proc)
 
     def unregister_proc(self, proc: subprocess.Popen) -> None:
         with self._lock:
@@ -236,29 +250,17 @@ class StandaloneDownloadManager:
             out_dir = self.active_output_dir
             pre_files = set(self.active_pre_files)
             st_time = self.active_start_time
+            stems = set(self.active_stems)
         for p in procs:
             kill_process_tree(p)
         if out_dir and os.path.isdir(out_dir):
             time.sleep(0.2)
-            self._cleanup_temp_in_dir(out_dir, pre_files, st_time)
+            self._cleanup_temp_in_dir(out_dir, pre_files, st_time, stems)
 
     def _cleanup_temp_in_dir(
-        self, output_dir: str, pre_files: set[str], start_time: float
+        self, output_dir: str, pre_files: set[str], start_time: float, stems: set[str] | tuple[str, ...] = ()
     ) -> None:
-        try:
-            for fname in os.listdir(output_dir):
-                if not TEMP_FILE_REGEX.search(fname):
-                    continue
-                fp = Path(output_dir) / fname
-                if not fp.is_file():
-                    continue
-                try:
-                    if fname not in pre_files or fp.stat().st_mtime >= start_time - 2.0:
-                        fp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        except OSError:
-            pass
+        cleanup_owned_temp_files(output_dir, pre_files, start_time, stems, pid=os.getpid())
 
     def _check_impersonate(self, ytdlp_exe: Path) -> bool:
         if self._impersonate_supported is not None:
@@ -286,26 +288,32 @@ class StandaloneDownloadManager:
         return bool(self._impersonate_supported)
 
     def start_download_async(
-        self, req_id: str, url: str, fmt: str
+        self, req_id: str, url: str, fmt: str, to_cache: bool = False
     ) -> threading.Thread:
         if self.active_thread is not None and self.active_thread.is_alive():
             self.cancel_active()
-            self.active_thread.join(timeout=2.0)
+            # Прапорець скасування можна зняти лише після повного виходу попереднього воркера
+            self.active_thread.join()
 
         self.cancel_event.clear()
         t = threading.Thread(
             target=self._download_worker,
-            args=(req_id, url, fmt),
+            args=(req_id, url, fmt, bool(to_cache)),
             daemon=False,
         )
         self.active_thread = t
         t.start()
         return t
 
-    def _download_worker(self, req_id: str, url: str, fmt: str) -> None:
-        debug_log("DL_START", f"id={req_id} fmt={fmt} url={url}")
+    def _download_worker(
+        self, req_id: str, url: str, fmt: str, to_cache: bool = False
+    ) -> None:
+        debug_log("DL_START", f"id={req_id} fmt={fmt} to_cache={to_cache} url={url}")
         cfg = load_config_file()
-        output_dir = str(cfg.get("output_dir") or "").strip() or get_default_downloads_dir()
+        if to_cache:
+            output_dir = str(get_media_cache_dir(create=True))
+        else:
+            output_dir = str(cfg.get("output_dir") or "").strip() or get_default_downloads_dir()
         try:
             os.makedirs(output_dir, exist_ok=True)
         except OSError as exc:
@@ -330,6 +338,7 @@ class StandaloneDownloadManager:
             self.active_output_dir = output_dir
             self.active_pre_files = pre_files
             self.active_start_time = start_time
+            self.active_stems = set()
 
         send_nm_message(
             {
@@ -356,7 +365,7 @@ class StandaloneDownloadManager:
             ok, msg, final_file, title, already_ex = False, str(exc), "", "", False
 
         if self.cancel_event.is_set():
-            self._cleanup_temp_in_dir(output_dir, pre_files, start_time)
+            self._cleanup_temp_in_dir(output_dir, pre_files, start_time, self.active_stems)
             debug_log("DL_CANCELLED", f"id={req_id}")
             send_nm_message(
                 {
@@ -380,7 +389,41 @@ class StandaloneDownloadManager:
                 append_history_entry(title or Path(final_file).stem, url, fmt_badge, final_file)
                 call_running_gui_ipc("/reload_history", {}, timeout=0.3)
 
-            debug_log("DL_OK", f"id={req_id} file={final_file}")
+            in_cache = bool(to_cache)
+            copied_to_clipboard = False
+            result_msg = msg
+            if in_cache:
+                copied_to_clipboard = bool(copy_file_to_clipboard_cf_hdrop(final_file))
+                try:
+                    ttl_raw = cfg.get("cache_ttl_hours", CACHE_DEFAULT_TTL_HOURS)
+                    ttl_h = (
+                        int(ttl_raw)
+                        if isinstance(ttl_raw, (int, float)) and not isinstance(ttl_raw, bool)
+                        else CACHE_DEFAULT_TTL_HOURS
+                    )
+                    max_mb_raw = cfg.get("cache_max_mb", CACHE_DEFAULT_MAX_MB)
+                    max_mb = (
+                        int(max_mb_raw)
+                        if isinstance(max_mb_raw, (int, float)) and not isinstance(max_mb_raw, bool)
+                        else CACHE_DEFAULT_MAX_MB
+                    )
+                    protected = get_clipboard_hdrop_paths() | {final_file}
+                    prune_media_cache(
+                        ttl_hours=float(max(0, ttl_h)),
+                        max_bytes=max(50, max_mb) * 1024 * 1024,
+                        max_files=CACHE_DEFAULT_MAX_FILES,
+                        min_age_sec=CACHE_DEFAULT_MIN_AGE_SEC,
+                        protected_paths=protected,
+                    )
+                except Exception as exc:
+                    debug_log("CACHE_PRUNE_ERR", f"{exc}")
+                result_msg = (
+                    "У кеші · скопійовано в буфер (Ctrl+V)"
+                    if copied_to_clipboard
+                    else "У кеші · натисніть «Копіювати» (Ctrl+V)"
+                )
+
+            debug_log("DL_OK", f"id={req_id} in_cache={in_cache} copied={copied_to_clipboard} file={final_file}")
             send_nm_message(
                 {
                     "type": "result",
@@ -391,7 +434,9 @@ class StandaloneDownloadManager:
                     "filename": Path(final_file).name,
                     "title": title or Path(final_file).stem,
                     "already_exists": already_ex,
-                    "message": msg,
+                    "in_cache": in_cache,
+                    "copied_to_clipboard": copied_to_clipboard,
+                    "message": result_msg,
                 }
             )
         else:
@@ -847,6 +892,8 @@ class StandaloneDownloadManager:
                     tgt = line.split("|", 1)[1].strip()
                     if tgt:
                         detected_filepath = tgt
+                        with self._lock:
+                            add_media_stem(self.active_stems, tgt)
                         stem_t = re.sub(r"\.f\d+$", "", Path(tgt).stem)
                         if stem_t:
                             detected_title = stem_t
@@ -871,6 +918,8 @@ class StandaloneDownloadManager:
                     fin = line.split("|", 1)[1].strip()
                     if fin:
                         detected_filepath = fin
+                        with self._lock:
+                            add_media_stem(self.active_stems, fin)
                         detected_title = Path(fin).stem
                     continue
 
@@ -915,8 +964,7 @@ class StandaloneDownloadManager:
             return False, "Скасовано.", "", detected_title, False
 
         if rc == 0:
-            if early_exists_abort:
-                self._cleanup_temp_in_dir(output_dir, pre_files, start_time)
+            self._cleanup_temp_in_dir(output_dir, pre_files, start_time, self.active_stems)
             final_file = self._resolve_final_file(
                 output_dir, pre_files, detected_filepath, start_time, already_downloaded
             )
@@ -962,34 +1010,9 @@ class StandaloneDownloadManager:
         start_time: float,
         already_downloaded: bool,
     ) -> str | None:
-        if detected_filepath and os.path.isfile(detected_filepath):
+        if already_downloaded and detected_filepath:
             return detected_filepath
-        if detected_filepath:
-            base = Path(detected_filepath)
-            stem_clean = re.sub(r"\.f\d+$", "", base.stem)
-            for ext in (".mp4", ".mp3", ".m4a", ".mkv", ".webm"):
-                cand = base.with_name(stem_clean + ext)
-                if cand.is_file():
-                    return str(cand)
-        if already_downloaded:
-            return detected_filepath
-        try:
-            cands: list[tuple[float, str]] = []
-            for fname in os.listdir(output_dir):
-                if TEMP_FILE_REGEX.search(fname):
-                    continue
-                fp = Path(output_dir) / fname
-                if not fp.is_file():
-                    continue
-                mt = fp.stat().st_mtime
-                if fname not in pre_files or mt >= start_time - 2.0:
-                    cands.append((mt, str(fp)))
-            if cands:
-                cands.sort(reverse=True)
-                return cands[0][1]
-        except OSError:
-            pass
-        return None
+        return resolve_final_file(output_dir, pre_files, detected_filepath, start_time, self.active_stems)
 
 
 def handle_command(msg: dict[str, Any], manager: StandaloneDownloadManager) -> None:
@@ -1014,6 +1037,7 @@ def handle_command(msg: dict[str, Any], manager: StandaloneDownloadManager) -> N
     if cmd == "download_now":
         url = str(msg.get("url") or "").strip()
         fmt = str(msg.get("format") or "video").strip().lower()
+        to_cache = bool(msg.get("to_cache", False))
         if fmt not in ("video", "mp3", "m4a"):
             fmt = "video"
         if not url.startswith(("http://", "https://")):
@@ -1027,7 +1051,7 @@ def handle_command(msg: dict[str, Any], manager: StandaloneDownloadManager) -> N
                 }
             )
             return
-        manager.start_download_async(req_id, url, fmt)
+        manager.start_download_async(req_id, url, fmt, to_cache=to_cache)
         return
 
     if cmd == "cancel":
@@ -1151,9 +1175,54 @@ def handle_command(msg: dict[str, Any], manager: StandaloneDownloadManager) -> N
         )
         return
 
+    if cmd == "save_cached_file":
+        filepath = str(msg.get("filepath") or "").strip()
+        norm_p = os.path.normpath(filepath) if filepath else ""
+        if not norm_p or not os.path.exists(norm_p):
+            send_nm_message(
+                {
+                    "type": "result",
+                    "id": req_id,
+                    "cmd": "save_cached_file",
+                    "ok": False,
+                    "error": "Файл у кеші не знайдено на диску.",
+                }
+            )
+            return
+        cfg = load_config_file()
+        output_dir = str(cfg.get("output_dir") or "").strip() or get_default_downloads_dir()
+        try:
+            new_path = move_cached_file_to_dir(norm_p, output_dir, allow_overwrite=False)
+        except Exception as exc:
+            send_nm_message(
+                {
+                    "type": "result",
+                    "id": req_id,
+                    "cmd": "save_cached_file",
+                    "ok": False,
+                    "error": f"Не вдалося зберегти файл у папку: {exc}",
+                }
+            )
+            return
+        update_history_filepath(norm_p, new_path)
+        call_running_gui_ipc("/reload_history", {}, timeout=0.3)
+        send_nm_message(
+            {
+                "type": "result",
+                "id": req_id,
+                "cmd": "save_cached_file",
+                "ok": True,
+                "filepath": new_path,
+                "filename": Path(new_path).name,
+                "message": "Збережено в папку",
+            }
+        )
+        return
+
     if cmd == "add_to_queue":
         url = str(msg.get("url") or "").strip()
         fmt = str(msg.get("format") or "video").strip().lower()
+        to_cache = bool(msg.get("to_cache", False))
         if not url.startswith(("http://", "https://")):
             send_nm_message(
                 {
@@ -1166,7 +1235,7 @@ def handle_command(msg: dict[str, Any], manager: StandaloneDownloadManager) -> N
             )
             return
         ipc_res = call_running_gui_ipc(
-            "/add_to_queue", {"url": url, "mode": fmt}, timeout=1.0
+            "/add_to_queue", {"url": url, "mode": fmt, "to_cache": to_cache}, timeout=1.0
         )
         if ipc_res and ipc_res.get("ok"):
             send_nm_message(
@@ -1181,7 +1250,10 @@ def handle_command(msg: dict[str, Any], manager: StandaloneDownloadManager) -> N
             )
             return
 
-        launched = spawn_gui_detached(["--minimized-tray", "--queue-url", url, "--mode", fmt])
+        launch_args = ["--minimized-tray", "--queue-url", url, "--mode", fmt]
+        if to_cache:
+            launch_args.append("--to-cache")
+        launched = spawn_gui_detached(launch_args)
         send_nm_message(
             {
                 "type": "result",

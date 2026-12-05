@@ -1,5 +1,5 @@
-// YoinkDL v8.1 — Фоновий Service Worker (Manifest V3)
-// Утримує Native Messaging порт під час завантаження, розпізнає активне відео стрічки TikTok і підтримує пряму відправку в Telegram.
+// YoinkDL v11.2 — Фоновий Service Worker (Manifest V3)
+// Утримує Native Messaging порт під час завантаження, підтримує кеш-режим, розпізнає активне відео стрічки TikTok і відправку в Telegram.
 
 importScripts("tiktok_detector.js");
 
@@ -23,6 +23,8 @@ let dlState = {
   filepath: "",
   filename: "",
   title: "",
+  in_cache: false,
+  copied_to_clipboard: false,
   error: ""
 };
 
@@ -51,6 +53,8 @@ function resetIdleStateObject() {
     filepath: "",
     filename: "",
     title: "",
+    in_cache: false,
+    copied_to_clipboard: false,
     error: ""
   };
 }
@@ -182,8 +186,17 @@ function ensureNativePort() {
           dlState.filepath = msg.filepath || "";
           dlState.filename = msg.filename || "";
           dlState.title = msg.title || msg.filename || "";
+          dlState.in_cache = Boolean(msg.in_cache);
+          dlState.copied_to_clipboard = Boolean(msg.copied_to_clipboard);
           dlState.error = "";
-          dlState.statusText = msg.message || "Завантажено успішно!";
+          if (dlState.in_cache) {
+            dlState.statusText =
+              msg.copied_to_clipboard === false
+                ? "У кеші · натисніть «Копіювати» (Ctrl+V)"
+                : "У кеші · скопійовано в буфер (Ctrl+V)";
+          } else {
+            dlState.statusText = msg.message || "Завантажено успішно!";
+          }
           updateBadge("✓", "#22C55E");
 
           if (shouldSendTelegram && dlState.filepath) {
@@ -296,9 +309,10 @@ function sendHostCommand(cmd, payload = {}, timeoutMs = 10000) {
   });
 }
 
-async function startBackgroundDownload(url, format, autoSendTelegram = false) {
+async function startBackgroundDownload(url, format, autoSendTelegram = false, toCache = false) {
   const cleanUrl = String(url || "").trim();
   const cleanFmt = ["video", "mp3", "m4a"].includes(format) ? format : "video";
+  const cacheFlag = Boolean(toCache);
   if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
     return { ok: false, error: "Вставте коректне http/https посилання." };
   }
@@ -320,19 +334,27 @@ async function startBackgroundDownload(url, format, autoSendTelegram = false) {
     eta: "",
     statusText: autoSendTelegram
       ? "Завантаження для відправки в Telegram..."
-      : "Запуск завантаження у фоні...",
+      : (cacheFlag ? "Завантаження у кеш..." : "Запуск завантаження у фоні..."),
     url: cleanUrl,
     format: cleanFmt,
     filepath: "",
     filename: "",
     title: "",
+    in_cache: false,
+    copied_to_clipboard: false,
     error: ""
   };
   updateBadge("0%", "#6366F1");
   await persistState();
 
   try {
-    port.postMessage({ id, cmd: "download_now", url: cleanUrl, format: cleanFmt });
+    port.postMessage({
+      id,
+      cmd: "download_now",
+      url: cleanUrl,
+      format: cleanFmt,
+      to_cache: cacheFlag
+    });
     return { ok: true, id, state: dlState };
   } catch (e) {
     activeDownloadReqId = null;
@@ -405,15 +427,16 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
 
-  const saved = await chrome.storage.local.get("yoinkFormat");
+  const saved = await chrome.storage.local.get(["yoinkFormat", "yoinkToCache"]);
   const fmt = saved.yoinkFormat || "video";
+  const toCache = Boolean(saved.yoinkToCache);
 
   if (info.menuItemId === "yoinkdl_dl_now") {
-    await startBackgroundDownload(targetUrl, fmt, false);
+    await startBackgroundDownload(targetUrl, fmt, false, toCache);
   } else if (info.menuItemId === "yoinkdl_dl_telegram") {
-    await startBackgroundDownload(targetUrl, fmt, true);
+    await startBackgroundDownload(targetUrl, fmt, true, toCache);
   } else if (info.menuItemId === "yoinkdl_queue") {
-    const res = await sendHostCommand("add_to_queue", { url: targetUrl, format: fmt }, 8000);
+    const res = await sendHostCommand("add_to_queue", { url: targetUrl, format: fmt, to_cache: toCache }, 8000);
     updateBadge(res.ok ? "+1" : "!", res.ok ? "#0EA5E9" : "#DC2626");
     setTimeout(() => {
       if (dlState.status !== "downloading") updateBadge("", "#6366F1");
@@ -482,7 +505,12 @@ chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
     }
 
     if (req.action === "download_now") {
-      const res = await startBackgroundDownload(req.url, req.format, Boolean(req.autoSendTelegram));
+      const res = await startBackgroundDownload(
+        req.url,
+        req.format,
+        Boolean(req.autoSendTelegram),
+        Boolean(req.to_cache)
+      );
       sendResponse(res);
       return;
     }
@@ -530,8 +558,28 @@ chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
       return;
     }
 
+    if (req.action === "save_cached_file") {
+      const res = await sendHostCommand("save_cached_file", { filepath: req.filepath || dlState.filepath }, 8000);
+      if (res && res.ok) {
+        if (res.filepath) {
+          dlState.filepath = res.filepath;
+          const parts = String(res.filepath).split(/[\\/]/);
+          dlState.filename = parts[parts.length - 1] || dlState.filename;
+        }
+        dlState.in_cache = false;
+        dlState.statusText = "Збережено в папку";
+        await persistState();
+      }
+      sendResponse(res);
+      return;
+    }
+
     if (req.action === "add_to_queue") {
-      const res = await sendHostCommand("add_to_queue", { url: req.url, format: req.format }, 8000);
+      const res = await sendHostCommand(
+        "add_to_queue",
+        { url: req.url, format: req.format, to_cache: Boolean(req.to_cache) },
+        8000
+      );
       if (res && res.ok) {
         dlState.status = "idle";
         dlState.error = "";

@@ -1,5 +1,5 @@
 """
-YoinkDL v11.1 — Edge WebView2 (PyWebView) Desktop Shell.
+YoinkDL v11.2 — Edge WebView2 (PyWebView) Desktop Shell.
 All business logic, yt-dlp/FFmpeg/gallery-dl pipelines, tray controller,
 IPC server, and GitHub updater live in yoinkdl_core.py.
 """
@@ -297,17 +297,18 @@ from yoinkdl_core import (
     APP_USER_MODEL_ID,
     APP_VERSION,
     LOCAL_MEDIA_EXTS,
-    MODE_AUDIO,
     MODE_VIDEO,
     LocalIPCServer,
     Win32TrayController,
     YoinkEngine,
     get_app_dir,
     get_clipboard_text,
+    get_media_cache_dir,
     normalize_local_media_path,
     open_external_url,
     parse_cli_args,
     prepend_app_dir_to_path,
+    resolve_external_mode,
     resource_path,
     send_ipc_to_running_instance,
     set_clipboard_text,
@@ -624,10 +625,19 @@ class YoinkBridgeApi:
         return {"ok": True}
 
     def get_history(self) -> list[dict[str, Any]]:
-        return list(self._engine.history_items)
+        return self._engine.get_history()
 
     def clear_history(self) -> list[dict[str, Any]]:
         return self._engine.clear_history()
+
+    def get_cache_stats(self) -> dict[str, int]:
+        return self._engine.get_cache_stats()
+
+    def clear_cache(self) -> dict[str, Any]:
+        return self._engine.clear_cache()
+
+    def save_cached_file_to_folder(self, filepath: str = "") -> dict[str, Any]:
+        return self._engine.save_cached_file_to_folder(str(filepath or "") or None)
 
     def toggle_gpu(self, enabled: bool) -> dict[str, Any]:
         self._engine.toggle_gpu(bool(enabled))
@@ -644,16 +654,19 @@ class YoinkWebViewShell:
         initial_open_url: str = "",
         initial_queue_url: str = "",
         initial_mode: str = "",
+        initial_to_cache: bool = False,
     ) -> None:
         self.start_in_tray = start_in_tray
         self.initial_open_url = initial_open_url.strip()
         self.initial_queue_url = initial_queue_url.strip()
         self.initial_mode = initial_mode.strip().lower()
+        self.initial_to_cache = bool(initial_to_cache)
 
         self._event_queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
         self._ui_ready = threading.Event()
         self._shutdown_done = False
         self._force_quit = False
+        self._hidden_in_tray = bool(start_in_tray)
         self._icon_handles: tuple[int, int] = (0, 0)
         self._window: Any = None
         self._tray: Win32TrayController | None = None
@@ -703,7 +716,11 @@ class YoinkWebViewShell:
         self.engine.run_startup_tasks()
 
         if self.initial_queue_url:
-            self._handle_ipc_add_to_queue(self.initial_queue_url, self.initial_mode or "video")
+            self._handle_ipc_add_to_queue(
+                self.initial_queue_url,
+                self.initial_mode or "video",
+                to_cache=self.initial_to_cache,
+            )
         elif self.initial_open_url:
             self._handle_ipc_open_url(self.initial_open_url, self.initial_mode)
 
@@ -876,22 +893,32 @@ class YoinkWebViewShell:
                 "pid": os.getpid(),
                 "queue_size": len(self.engine.download_queue),
                 "busy": bool(self.engine.is_downloading),
+                "is_downloading": bool(self.engine.is_downloading),
+                "hidden_in_tray": self._hidden_in_tray,
             },
             on_focus=self.restore_from_tray,
             on_open_url=self._handle_ipc_open_url,
             on_add_to_queue=self._handle_ipc_add_to_queue,
-            on_reload_history=lambda: self.engine._emit_history(),
+            on_reload_history=self._handle_ipc_reload_history,
             debug_log_fn=self.engine._debug_log,
         )
         self._ipc.start()
+
+    def _handle_ipc_reload_history(self) -> None:
+        self.engine.load_history()
+        self.engine._emit_history()
 
     def _handle_ipc_open_url(self, url: str, mode: str) -> None:
         self.restore_from_tray()
         self._enqueue_event("ipc_open_url", {"url": url, "mode": mode})
 
-    def _handle_ipc_add_to_queue(self, url: str, mode: str) -> int:
-        target_mode = MODE_AUDIO if str(mode).lower() == "audio" else MODE_VIDEO
-        res = self.engine.add_to_queue({"url": url, "mode": target_mode})
+    def _handle_ipc_add_to_queue(self, url: str, mode: str, to_cache: bool = False) -> int:
+        fields = resolve_external_mode(mode, str(self.engine.config.get("audio_quality") or ""))
+        payload: dict[str, Any] = {"url": url, **fields}
+        if to_cache:
+            payload["save_to_cache"] = True
+            payload["output_dir"] = str(get_media_cache_dir(create=True))
+        res = self.engine.add_to_queue(payload)
         return int(res.get("count") or len(self.engine.download_queue))
 
     def hide_to_tray(self) -> None:
@@ -899,6 +926,7 @@ class YoinkWebViewShell:
         if win is None:
             return
         self._persist_window_geometry()
+        self._hidden_in_tray = True
         try:
             win.hide()
         except Exception:
@@ -910,6 +938,7 @@ class YoinkWebViewShell:
         win = self._window
         if win is None:
             return
+        self._hidden_in_tray = False
         try:
             win.show()
         except Exception:
@@ -1147,7 +1176,7 @@ def main() -> None:
         if cli.queue_url:
             if send_ipc_to_running_instance(
                 "/add_to_queue",
-                {"url": cli.queue_url, "mode": cli.mode or "video"},
+                {"url": cli.queue_url, "mode": cli.mode or "video", "to_cache": bool(cli.to_cache)},
                 ignore_pid=cli.ignore_pid,
             ):
                 if not cli.minimized_tray:
@@ -1175,6 +1204,7 @@ def main() -> None:
         initial_open_url=cli.open_url,
         initial_queue_url=cli.queue_url,
         initial_mode=cli.mode,
+        initial_to_cache=bool(cli.to_cache),
     )
     shell.run()
 
