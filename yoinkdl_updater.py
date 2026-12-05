@@ -274,6 +274,7 @@ def build_apply_update_bat_script(
     *,
     relaunch: bool = True,
     kill_host: bool = True,
+    webview_storage_dir: Path | None = None,
 ) -> str:
     """Генерує від'єднаний Windows .bat скрипт безпечного самооновлення (UTF-8 без BOM)."""
     excl_list = " ".join(sorted(UPDATE_PRESERVE_FILES | set(FFMPEG_SHARED_DLL_PATTERNS) | {"debug.log", "cookies.txt"}))
@@ -352,6 +353,21 @@ def build_apply_update_bat_script(
         [
             'if exist "%ZIP_FILE%" del /F /Q "%ZIP_FILE%" >nul 2>&1',
             'rmdir /S /Q "%BACKUP_DIR%" >nul 2>&1',
+        ]
+    )
+    if webview_storage_dir is not None:
+        wv_s = _escape_bat_percent(str(webview_storage_dir.resolve()))
+        lines.extend(
+            [
+                f'set "WEBVIEW_DIR={wv_s}"',
+                'if exist "%WEBVIEW_DIR%\\.ui_fingerprint" del /F /Q "%WEBVIEW_DIR%\\.ui_fingerprint" >nul 2>&1',
+                'if exist "%WEBVIEW_DIR%\\EBWebView\\Default\\Cache" rmdir /S /Q "%WEBVIEW_DIR%\\EBWebView\\Default\\Cache" >nul 2>&1',
+                'if exist "%WEBVIEW_DIR%\\EBWebView\\Default\\Code Cache" rmdir /S /Q "%WEBVIEW_DIR%\\EBWebView\\Default\\Code Cache" >nul 2>&1',
+                'if exist "%WEBVIEW_DIR%\\EBWebView\\Default\\Service Worker" rmdir /S /Q "%WEBVIEW_DIR%\\EBWebView\\Default\\Service Worker" >nul 2>&1',
+            ]
+        )
+    lines.extend(
+        [
             "goto :finish",
             "",
             ":backup_failed",

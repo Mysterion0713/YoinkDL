@@ -445,6 +445,12 @@ def get_debug_log_path() -> Path:
     return get_app_dir() / "debug.log"
 
 
+def get_webview_storage_dir() -> Path:
+    """Повертає стандартну директорію профілю Edge WebView2 для YoinkDL."""
+    local_appdata = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or str(get_app_dir())
+    return Path(local_appdata) / "YoinkDL" / "WebView2"
+
+
 def get_ipc_runtime_path(app_dir: Path | None = None) -> Path:
     base = (app_dir or get_app_dir()).resolve()
     h = hashlib.sha1(os.path.normcase(str(base)).encode("utf-8")).hexdigest()[:12]

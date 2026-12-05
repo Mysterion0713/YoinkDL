@@ -147,6 +147,7 @@ from yoinkdl_shared import (  # noqa: F401
     get_gallery_dl_exe_path,
     get_history_path,
     get_ipc_runtime_path,
+    get_webview_storage_dir,
     get_ytdlp_exe_path,
     is_audio_mode,
     is_direct_gallery_url,
@@ -3850,8 +3851,14 @@ class YoinkEngine:
                 app_dir = get_app_dir()
                 payload_root = extract_and_prepare_update_stage(zip_path, stage_dir, app_dir)
                 bat_script = build_apply_update_bat_script(
-                    old_pid=os.getpid(), stage_dir=stage_dir, payload_root=payload_root,
-                    target_app_dir=app_dir, zip_path=zip_path, relaunch=True, kill_host=True,
+                    old_pid=os.getpid(),
+                    stage_dir=stage_dir,
+                    payload_root=payload_root,
+                    target_app_dir=app_dir,
+                    zip_path=zip_path,
+                    relaunch=True,
+                    kill_host=True,
+                    webview_storage_dir=get_webview_storage_dir(),
                 )
                 bat_path.write_bytes(bat_script.encode("utf-8"))
                 self._emit("update_progress", {"fraction": 1.0, "text": "Оновлення готове! Перезапуск YoinkDL...", "done": True, "error": "", "cancelled": False})
