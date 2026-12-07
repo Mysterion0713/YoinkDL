@@ -37,8 +37,10 @@
     isLocalFile: false,
     localAudioOnly: false,
     isGallery: false,
+    isLive: false,
     hasVideoStream: false,
     previewDuration: 0,
+    clipRangeUserEdited: false,
     lastDownloadedFile: "",
     lastDownloadedInCache: false,
     cacheStats: { count: 0, bytes: 0 },
@@ -144,6 +146,25 @@
     return /^[a-zA-Z]:[\\/]/.test(s) || /^\\\\[^\\]/.test(s);
   }
 
+  function computeDefaultClipRange(duration, startHint = 0) {
+    const dur = Math.max(0, Number(duration) || 0);
+    if (dur <= 0) {
+      return { start: 0, end: null };
+    }
+    const minGap = 0.2;
+    const rawHint = Math.max(0, Number(startHint) || 0);
+    const start = rawHint > 0 && rawHint < dur - minGap ? Math.round(rawHint * 10) / 10 : 0;
+    const rawEnd = dur <= 60 ? dur : Math.min(dur, start + 10);
+    const end = Math.min(dur, Math.max(rawEnd, Math.min(dur, start + minGap)));
+    return { start, end };
+  }
+
+  function updateTimelineModeUI() {
+    const unknownDur = !state.isGallery && !state.isLive && state.previewDuration <= 0;
+    $("filmstripTimeline").classList.toggle("hidden", unknownDur);
+    $("timelineUnknownHint").classList.toggle("hidden", !unknownDur);
+  }
+
   // ---------------------------------------------------------------------------
   // 60-144 FPS Interactive Telegram-style Filmstrip Timeline
   // ---------------------------------------------------------------------------
@@ -162,7 +183,7 @@
 
       this.duration = 0;
       this.startSec = 0;
-      this.endSec = 10;
+      this.endSec = null;
       this.playheadSec = 0;
       this.minGap = 0.2;
 
@@ -238,6 +259,7 @@
     _updateFromClientX(clientX, immediateFrame) {
       const rect = this.track.getBoundingClientRect();
       if (rect.width <= 0 || this.duration <= 0) return;
+      state.clipRangeUserEdited = true;
       const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
       const sec = Math.round(frac * this.duration * 10) / 10;
 
@@ -274,18 +296,23 @@
     setDuration(dur, initialStart = 0, initialEnd = null) {
       this.duration = Math.max(0, Number(dur) || 0);
       if (this.duration > 0) {
-        this.startSec = Math.max(0, Math.min(initialStart || 0, Math.max(0, this.duration - this.minGap)));
-        const defaultEnd = initialEnd !== null ? initialEnd : this.duration;
-        this.endSec = Math.max(this.startSec + this.minGap, Math.min(defaultEnd, this.duration));
+        const defRange = computeDefaultClipRange(this.duration, initialStart || 0);
+        const startVal = initialStart > 0 && initialStart < this.duration - this.minGap
+          ? initialStart
+          : defRange.start;
+        const endVal = initialEnd !== null ? initialEnd : defRange.end;
+        this.startSec = Math.max(0, Math.min(startVal, Math.max(0, this.duration - this.minGap)));
+        this.endSec = Math.min(this.duration, Math.max(this.startSec + this.minGap, Math.min(Number(endVal) || this.duration, this.duration)));
         this.playheadSec = this.startSec;
       } else {
         this.startSec = 0;
-        this.endSec = 10;
+        this.endSec = null;
         this.playheadSec = 0;
       }
       this._renderRuler();
       this.render();
       syncTimecodeInputsFromTimeline();
+      updateTimelineModeUI();
       updateClipDurationBadge();
     }
 
@@ -346,9 +373,19 @@
     }
 
     render() {
-      const dur = this.duration > 0 ? this.duration : Math.max(this.endSec, 10);
+      if (this.duration <= 0) {
+        this.dimLeft.style.width = "0%";
+        this.dimRight.style.width = "0%";
+        this.selection.style.left = "0%";
+        this.selection.style.width = "100%";
+        this.playhead.style.left = "0%";
+        updateClipDurationBadge();
+        return;
+      }
+      const dur = this.duration;
+      const endVal = this.endSec !== null ? Math.min(dur, this.endSec) : dur;
       const leftPct = Math.max(0, Math.min(100, (this.startSec / dur) * 100));
-      const rightPct = Math.max(leftPct, Math.min(100, (this.endSec / dur) * 100));
+      const rightPct = Math.max(leftPct, Math.min(100, (endVal / dur) * 100));
       const playPct = Math.max(0, Math.min(100, (this.playheadSec / dur) * 100));
 
       this.dimLeft.style.width = `${leftPct}%`;
@@ -364,7 +401,13 @@
 
   function syncTimecodeInputsFromTimeline() {
     $("clipStartInput").value = formatTimecode(timeline.startSec, true);
-    $("clipEndInput").value = formatTimecode(timeline.endSec, true);
+    if (timeline.duration > 0 && timeline.endSec !== null) {
+      $("clipEndInput").value = formatTimecode(Math.min(timeline.duration, timeline.endSec), true);
+    } else if (timeline.endSec !== null) {
+      $("clipEndInput").value = formatTimecode(timeline.endSec, true);
+    } else {
+      $("clipEndInput").value = "";
+    }
     updateClipDurationBadge();
   }
 
@@ -1022,8 +1065,10 @@
         state.isLocalFile = Boolean(payload.is_local);
         state.localAudioOnly = Boolean(payload.local_audio_only);
         state.isGallery = Boolean(payload.is_gallery);
+        state.isLive = Boolean(payload.is_live);
         state.hasVideoStream = Boolean(payload.has_video_stream);
         state.previewDuration = Number(payload.duration) || 0;
+        state.clipRangeUserEdited = false;
 
         $("previewCard").classList.remove("hidden");
         $("previewLoading").classList.add("hidden");
@@ -1066,19 +1111,23 @@
           setModeUI(state.options.mode_audio, false);
         }
 
+        const clipBlocked = state.isGallery || state.isLive;
         $("clipCheckWrap").classList.toggle("hidden", state.isGallery);
-        $("clipCheck").disabled = state.isGallery;
-        $("previewClipBtn").disabled = state.isGallery;
-        if (state.isGallery) {
+        $("clipCheck").disabled = clipBlocked;
+        $("previewClipBtn").disabled = clipBlocked;
+        if (clipBlocked) {
           $("clipCheck").checked = false;
           $("clipSection").classList.add("hidden");
           $("clipSizeBadge").classList.add("hidden");
-          timeline.setDuration(0, 0, 0);
-        } else {
-          const startSec = payload.timestamp_sec && payload.timestamp_sec > 0 && payload.timestamp_sec < state.previewDuration
+          timeline.setDuration(0, 0, null);
+        } else if (state.previewDuration > 0) {
+          const startHint = payload.timestamp_sec && payload.timestamp_sec > 0 && payload.timestamp_sec < state.previewDuration
             ? payload.timestamp_sec
             : 0;
-          timeline.setDuration(state.previewDuration, startSec, state.previewDuration > 0 ? state.previewDuration : 10);
+          const defRange = computeDefaultClipRange(state.previewDuration, startHint);
+          timeline.setDuration(state.previewDuration, defRange.start, defRange.end);
+        } else {
+          timeline.setDuration(0, 0, null);
         }
         timeline.setTiles([]);
 
@@ -1207,8 +1256,10 @@
         state.isLocalFile = false;
         state.localAudioOnly = false;
         state.isGallery = false;
+        state.isLive = false;
         state.hasVideoStream = false;
         state.previewDuration = 0;
+        state.clipRangeUserEdited = false;
         $("previewCard").classList.add("hidden");
         $("previewContent").classList.add("hidden");
         $("previewError").classList.add("hidden");
@@ -1221,7 +1272,7 @@
         $("progressBar").style.width = "0%";
         $("progressStats").textContent = "";
         $("playlistCounter").classList.add("hidden");
-        timeline.setDuration(0, 0, 10);
+        timeline.setDuration(0, 0, null);
         timeline.setTiles([]);
         updateClearUrlBtn();
         break;
@@ -1510,18 +1561,32 @@
     });
 
     $("clipCheck").addEventListener("change", () => {
-      if (state.isGallery) {
+      if (state.isGallery || state.isLive) {
         $("clipCheck").checked = false;
         $("clipSection").classList.add("hidden");
         return;
       }
       const on = $("clipCheck").checked;
       $("clipSection").classList.toggle("hidden", !on);
-      if (on && state.previewDuration > 0) {
-        timeline.render();
-        scheduleSizeEstimate();
-        if (state.hasVideoStream && !state.isGallery && !isAudioMode() && $("activeFrameImg").classList.contains("hidden")) {
-          timeline._requestActiveFrame("playhead", true);
+      if (on) {
+        updateTimelineModeUI();
+        if (state.previewDuration > 0) {
+          const curEnd = parseTimecode($("clipEndInput").value);
+          if (!state.clipRangeUserEdited || curEnd === null || curEnd > state.previewDuration) {
+            const defRange = computeDefaultClipRange(state.previewDuration, timeline.startSec);
+            timeline.setDuration(state.previewDuration, defRange.start, defRange.end);
+          } else {
+            timeline.render();
+          }
+          scheduleSizeEstimate();
+          if (state.hasVideoStream && !state.isGallery && !isAudioMode() && $("activeFrameImg").classList.contains("hidden")) {
+            timeline._requestActiveFrame("playhead", true);
+          }
+        } else {
+          if (!$("clipStartInput").value.trim()) {
+            $("clipStartInput").value = "00:00:00.0";
+          }
+          updateClipDurationBadge();
         }
       }
     });
@@ -1618,10 +1683,14 @@
     });
 
     const syncManualTimecodes = () => {
+      state.clipRangeUserEdited = true;
       const s = parseTimecode($("clipStartInput").value);
       const e = parseTimecode($("clipEndInput").value);
       if (s !== null && e !== null && e > s) {
         timeline.setRange(s, e);
+        if (timeline.duration > 0) {
+          syncTimecodeInputsFromTimeline();
+        }
         scheduleSizeEstimate();
       } else {
         updateClipDurationBadge();

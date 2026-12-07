@@ -313,6 +313,73 @@ class TestSmallFixes(TempDirCase):
         task = engine.make_task_from_payload({"url": gal_url, "clip_enabled": True, "clip_start": "00:00:00", "clip_end": "00:00:10"})
         self.assertFalse(task.clip_enabled)
 
+    def test_clip_default_range_reels_long_and_unknown_duration(self) -> None:
+        # Short video (7s reel / short): full 0..7s, never fake 10s
+        self.assertEqual(shared.compute_default_clip_range(7.0), (0.0, 7.0))
+        self.assertEqual(shared.compute_default_clip_range(60.0), (0.0, 60.0))
+
+        # Long video (> 60s): default 0..10s (or start_hint..start_hint+10)
+        self.assertEqual(shared.compute_default_clip_range(185.0), (0.0, 10.0))
+        self.assertEqual(shared.compute_default_clip_range(185.0, 30.0), (30.0, 40.0))
+
+        # Unknown duration (0 or None): end is None (no fake 10s)
+        self.assertEqual(shared.compute_default_clip_range(0.0), (0.0, None))
+        self.assertEqual(shared.compute_default_clip_range(None), (0.0, None))
+
+        # Manual range with unknown duration has no artificial 10s cap
+        ok_unk, err_unk = shared.validate_clip_range("00:00:05", "00:02:30", duration_sec=0.0)
+        self.assertTrue(ok_unk, err_unk)
+
+        # Frontend uses computeDefaultClipRange + timelineUnknownHint and does not hardcode fake 10s
+        app_js = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("computeDefaultClipRange", app_js)
+        self.assertIn("timelineUnknownHint", app_js)
+        self.assertNotIn("timeline.setDuration(0, 0, 10)", app_js)
+
+    def test_add_to_queue_validates_clip_range_and_startup_cleanup_signature(self) -> None:
+        import yoinkdl_win32 as win32
+
+        engine = _engine(self.tmp)
+        reel_url = "https://www.instagram.com/reel/ABC123/"
+        engine._last_inspected_url = reel_url
+        engine.preview_duration = 7.0
+
+        # Invalid: end <= start
+        r_bad_order = engine.add_to_queue(
+            {"url": reel_url, "clip_enabled": True, "clip_start": "00:00:05", "clip_end": "00:00:02"}
+        )
+        self.assertFalse(r_bad_order.get("ok"))
+        self.assertEqual(len(engine.download_queue), 0)
+
+        # Invalid: end exceeds real 7s reel duration (fake 10s rejected!)
+        r_over = engine.add_to_queue(
+            {"url": reel_url, "clip_enabled": True, "clip_start": "00:00:00", "clip_end": "00:00:10"}
+        )
+        self.assertFalse(r_over.get("ok"))
+        self.assertEqual(len(engine.download_queue), 0)
+
+        # Valid: within 7s reel duration
+        r_ok = engine.add_to_queue(
+            {"url": reel_url, "clip_enabled": True, "clip_start": "00:00:00", "clip_end": "00:00:07"}
+        )
+        self.assertTrue(r_ok.get("ok"))
+        self.assertEqual(len(engine.download_queue), 1)
+
+        # Unknown duration (preview_duration == 0): manual range > 10s accepted cleanly without clamping
+        unk_url = "https://example.com/unknown-len"
+        engine._last_inspected_url = unk_url
+        engine.preview_duration = 0.0
+        r_unk = engine.add_to_queue(
+            {"url": unk_url, "clip_enabled": True, "clip_start": "00:00:05", "clip_end": "00:01:45"}
+        )
+        self.assertTrue(r_unk.get("ok"))
+        self.assertEqual(engine.download_queue[-1].clip_end, "00:01:45")
+
+        # Startup orphan temp cleanup accepts debug_log_fn and returns (count, bytes) without TypeError
+        res_cleanup = win32.cleanup_orphan_temp_files(debug_log_fn=lambda tag, msg: None)
+        self.assertIsInstance(res_cleanup, tuple)
+        self.assertEqual(len(res_cleanup), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

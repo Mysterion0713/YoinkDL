@@ -118,6 +118,7 @@ from yoinkdl_shared import (  # noqa: F401
     build_js_runtime_args,
     build_thumbnail_fetch_candidates,
     clean_title_string,
+    compute_default_clip_range,
     copy_file_to_clipboard_cf_hdrop,
     derive_gallery_folder_name,
     download_suno_url_to_file,
@@ -181,6 +182,7 @@ from yoinkdl_shared import (  # noqa: F401
     save_history_file,
     set_clipboard_text,
     should_fallback_to_gallery_dl,
+    validate_clip_range,
 )
 from yoinkdl_win32 import (  # noqa: F401
     LocalIPCServer,
@@ -790,9 +792,12 @@ class YoinkEngine:
 
     def _startup_maintenance_worker(self, extra_ext_id: str) -> None:
         try:
-            removed = cleanup_orphan_temp_files(debug_log_fn=self._debug_log)
+            removed, freed_bytes = cleanup_orphan_temp_files(debug_log_fn=self._debug_log)
             if removed > 0:
-                self._debug_log("CLEANUP", f"Автоприбирання %TEMP% на старті: видалено {removed} файл(ів)")
+                self._debug_log(
+                    "CLEANUP",
+                    f"Автоприбирання %TEMP% на старті: видалено {removed} файл(ів) ({format_archive_size(freed_bytes)})",
+                )
         except Exception:
             pass
         try:
@@ -1476,6 +1481,7 @@ class YoinkEngine:
         ).strip()
 
         mode = MODE_AUDIO if local_audio_only else str(self.config.get("mode") or MODE_VIDEO)
+        is_live = False
         if is_gallery:
             dur_str = "Фото-пост / Галерея"
             size_str = format_gallery_count_label(info)
@@ -1513,6 +1519,7 @@ class YoinkEngine:
                 "is_local": is_local,
                 "local_audio_only": local_audio_only,
                 "is_gallery": is_gallery,
+                "is_live": is_live,
                 "is_suno": is_suno,
                 "timestamp_sec": ts_sec,
                 "has_video_stream": bool(v_url),
@@ -2281,12 +2288,25 @@ class YoinkEngine:
             status=QUEUE_WAITING,
         )
 
+    def _validate_task_clip_range(self, task: QueueItem) -> tuple[bool, str]:
+        if not task.clip_enabled:
+            return (True, "")
+        known_dur: float | None = None
+        if self._last_inspected_url and self._last_inspected_url == task.url and self.preview_duration > 0:
+            known_dur = float(self.preview_duration)
+        return validate_clip_range(task.clip_start, task.clip_end, duration_sec=known_dur)
+
     def add_to_queue(self, payload: dict[str, Any]) -> dict[str, Any]:
         raw_url = str(payload.get("url") or "").strip()
         if not raw_url:
             self._set_status("Вставте посилання або файл, щоб додати в чергу.", "warning")
             return {"ok": False}
         item = self.make_task_from_payload(payload)
+        if item.clip_enabled:
+            ok_clip, clip_err = self._validate_task_clip_range(item)
+            if not ok_clip:
+                self._set_status(clip_err, "warning")
+                return {"ok": False, "error": clip_err}
         self.download_queue.append(item)
         self._emit_queue()
         self._set_status(f"Додано в чергу ({len(self.download_queue)}).", "text")
@@ -2344,11 +2364,10 @@ class YoinkEngine:
         if not run_queue_only and raw_url:
             direct_task = self.make_task_from_payload(payload)
             if direct_task.clip_enabled:
-                s_v = parse_timecode_to_seconds(direct_task.clip_start)
-                e_v = parse_timecode_to_seconds(direct_task.clip_end)
-                if s_v is None or e_v is None or e_v - s_v < 0.2:
-                    self._set_status("Некоректний діапазон обрізки («Кінець» має бути більшим за «Початок»).", "warning")
-                    return {"ok": False}
+                ok_clip, clip_err = self._validate_task_clip_range(direct_task)
+                if not ok_clip:
+                    self._set_status(clip_err, "warning")
+                    return {"ok": False, "error": clip_err}
             try:
                 os.makedirs(direct_task.output_dir, exist_ok=True)
             except OSError as exc:

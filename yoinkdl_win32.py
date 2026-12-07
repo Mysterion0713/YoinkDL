@@ -103,7 +103,9 @@ def get_clipboard_hdrop_paths() -> set[str]:
     return paths
 
 
-def cleanup_orphan_temp_files() -> tuple[int, int]:
+def cleanup_orphan_temp_files(
+    debug_log_fn: Callable[[str, str], None] | None = None,
+) -> tuple[int, int]:
     """
     Перевіряє %TEMP% на старі «сирітські» файли yoinkdl_prev_<pid>_*, yoinkdl_suno_prev_<pid>_*,
     yoinkdl_ipc_*.json від процесів, яких уже не існує, і тихо прибирає їх.

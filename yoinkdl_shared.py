@@ -36,7 +36,7 @@ if sys.platform == "win32":
 
 
 APP_NAME = "YoinkDL"
-APP_VERSION = "11.2"
+APP_VERSION = "11.3"
 GITHUB_REPO = "Mysterion0713/YoinkDL"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -1912,6 +1912,79 @@ def format_clip_filename_tag(clip_start: str, clip_end: str) -> str:
         return f"{mins:02d}-{secs:02d}{frac_sfx}"
 
     return f"_{_fmt_tc(s_sec, clip_start)}_{_fmt_tc(e_sec, clip_end)}"
+
+
+SHORT_CLIP_DEFAULT_THRESHOLD_SEC = 60.0
+LONG_CLIP_DEFAULT_END_SEC = 10.0
+CLIP_RANGE_MIN_GAP_SEC = 0.2
+
+
+def compute_default_clip_range(
+    duration_sec: float | None,
+    start_hint_sec: float | None = None,
+    *,
+    short_threshold_sec: float = SHORT_CLIP_DEFAULT_THRESHOLD_SEC,
+    long_default_len_sec: float = LONG_CLIP_DEFAULT_END_SEC,
+) -> tuple[float, float | None]:
+    """
+    Compute default clip (start_sec, end_sec) range:
+    - Unknown duration (<= 0 or None): (start, None) — never invent a fake 10s end.
+    - Short video (0 < duration <= 60s, Reels/Shorts/TikTok): full range [start, duration], never exceeding duration.
+    - Long video (> 60s): [start, min(duration, start + 10s)].
+    """
+    dur = float(duration_sec) if isinstance(duration_sec, (int, float)) and duration_sec > 0 else 0.0
+    raw_hint = float(start_hint_sec) if isinstance(start_hint_sec, (int, float)) and start_hint_sec > 0 else 0.0
+    if dur <= 0.0:
+        return (max(0.0, raw_hint), None)
+
+    max_start = max(0.0, dur - CLIP_RANGE_MIN_GAP_SEC)
+    start = raw_hint if (0.0 < raw_hint < max_start) else 0.0
+    if dur <= short_threshold_sec:
+        end = dur
+    else:
+        end = min(dur, start + long_default_len_sec)
+    end = min(dur, max(end, min(dur, start + CLIP_RANGE_MIN_GAP_SEC)))
+    return (start, end)
+
+
+def validate_clip_range(
+    clip_start: str,
+    clip_end: str,
+    duration_sec: float | None = None,
+    *,
+    min_duration_sec: float = CLIP_RANGE_MIN_GAP_SEC,
+) -> tuple[bool, str]:
+    """
+    Validate clip start/end timecodes.
+    - Requires valid timecodes with clip_start < clip_end (by at least min_duration_sec).
+    - When duration_sec > 0, rejects ranges exceeding the real media duration (with 0.25s rounding grace).
+    - When duration_sec is None or <= 0, allows any valid manual range without an artificial 10s cap.
+    """
+    s_v = parse_timecode_to_seconds(clip_start)
+    e_v = parse_timecode_to_seconds(clip_end)
+    if s_v is None or e_v is None:
+        return (
+            False,
+            "Некоректний формат таймкодів обрізки (вкажіть «Початок» і «Кінець», напр. 00:00:00 — 00:00:10).",
+        )
+    if s_v < 0 or e_v <= s_v or (e_v - s_v) < min_duration_sec:
+        return (
+            False,
+            "Некоректний діапазон обрізки («Кінець» має бути більшим за «Початок»).",
+        )
+    if isinstance(duration_sec, (int, float)) and duration_sec > 0:
+        dur = float(duration_sec)
+        if s_v >= dur:
+            return (
+                False,
+                f"Початок обрізки перевищує тривалість відео ({format_duration(dur)}).",
+            )
+        if e_v > dur + 0.25:
+            return (
+                False,
+                f"Кінець обрізки перевищує тривалість відео ({format_duration(dur)}).",
+            )
+    return (True, "")
 
 
 def mask_sensitive_log_text(text: str) -> str:
