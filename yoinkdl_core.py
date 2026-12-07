@@ -328,8 +328,18 @@ class YoinkEngine:
         self._last_download_err_badge = ""
         self._last_progress_emit_ts = 0.0
         self._latest_update_info: ReleaseUpdateInfo | None = None
+        self._webview_storage_dir: Path | None = None
         self._cache_stop_event = threading.Event()
         self._start_cache_maintenance_loop()
+
+    def set_webview_storage_dir(self, storage_dir: Path | str | None) -> None:
+        if storage_dir is None:
+            self._webview_storage_dir = None
+            return
+        try:
+            self._webview_storage_dir = Path(storage_dir)
+        except Exception:
+            self._webview_storage_dir = None
 
     # ------------------------------------------------------------------
     # Події та логування
@@ -1127,6 +1137,7 @@ class YoinkEngine:
                     "mp4",
                     "-o",
                     str(cache_path),
+                    "--",
                     webpage_url,
                 ]
             )
@@ -1158,6 +1169,9 @@ class YoinkEngine:
             return {"ok": False, "error": "Порожній рядок"}
 
         local_media = normalize_local_media_path(raw)
+        if local_media is None and not raw.lower().startswith(("http://", "https://")):
+            self._set_status("Вкажіть коректне http/https посилання або локальний медіафайл.", "warning")
+            return {"ok": False, "error": "Некоректне посилання (очікується http://, https:// або локальний файл)."}
         url = local_media if local_media is not None else raw
 
         if not force and self.is_inspecting and self._currently_inspecting_url == url:
@@ -1359,7 +1373,7 @@ class YoinkEngine:
                     if self._impersonate_chrome_supported:
                         cmd.extend(["--impersonate", "chrome"])
                 cmd.extend(build_cookies_args(cookies_browser, cookies_file))
-                cmd.append(url)
+                cmd.extend(["--", url])
 
                 self._debug_log("INSPECT", f"req#{req_id} запуск yt-dlp.exe (--dump-single-json)")
                 ret_code, out_str, err_str = self._run_preview_subproc_with_timeout(cmd, timeout_sec=60.0)
@@ -1845,7 +1859,17 @@ class YoinkEngine:
             if bool(self.config.get("clean_filenames", False))
             else re.sub(r'[<>:"/\\|?*]', "_", raw_title).strip(" .")
         )
-        target_path = Path(output_dir) / f"{(safe_stem[:110] if safe_stem else 'video')}_cover.jpg"
+        base_stem = safe_stem[:110] if safe_stem else "video"
+        allow_overwrite = bool(self.config.get("overwrite", False))
+        target_path = Path(output_dir) / f"{base_stem}_cover.jpg"
+        if not allow_overwrite and target_path.exists():
+            idx = 1
+            while True:
+                cand = Path(output_dir) / f"{base_stem}_cover_{idx}.jpg"
+                if not cand.exists():
+                    target_path = cand
+                    break
+                idx += 1
 
         def _worker() -> None:
             try:
@@ -1862,7 +1886,9 @@ class YoinkEngine:
                     target_path.write_bytes(raw_bytes)
                 else:
                     raise RuntimeError("Сервер відхилив запит на завантаження обкладинки.")
-                self._enable_post_download(str(target_path))
+                has_existing_media = bool(self.last_downloaded_file and os.path.exists(self.last_downloaded_file))
+                if not self.is_downloading and not has_existing_media:
+                    self._enable_post_download(str(target_path))
                 self._set_status(f"Обкладинку збережено: {target_path.name}", "success")
                 self._log(f"🖼 Обкладинку збережено: {target_path}")
             except Exception as exc:
@@ -1937,7 +1963,7 @@ class YoinkEngine:
                 str(ytdlp_exe), "--encoding", "utf-8", "-g",
                 "-f", "b[height<=720][vcodec!=none][acodec!=none]/b[vcodec!=none][acodec!=none]/b",
                 "--no-playlist", "--no-warnings",
-            ] + build_js_runtime_args() + imp_args + cookies_args + [url]
+            ] + build_js_runtime_args() + imp_args + cookies_args + ["--", url]
             code_g, out_g, _err_g = self._run_preview_subproc_with_timeout(g_cmd, timeout_sec=18.0)
             if code_g == 0 and out_g.strip():
                 lines_g = [ln.strip() for ln in out_g.strip().splitlines() if ln.strip().startswith("http")]
@@ -1952,7 +1978,7 @@ class YoinkEngine:
         j_cmd = [
             str(ytdlp_exe), "--encoding", "utf-8", "--dump-single-json",
             "--no-playlist", "--no-warnings",
-        ] + build_js_runtime_args() + imp_args + cookies_args + [url]
+        ] + build_js_runtime_args() + imp_args + cookies_args + ["--", url]
         code_j, out_j, err_j = self._run_preview_subproc_with_timeout(j_cmd, timeout_sec=25.0)
         if code_j == 0 and out_j.strip():
             for line in reversed(out_j.strip().splitlines()):
@@ -2301,6 +2327,10 @@ class YoinkEngine:
         if not raw_url:
             self._set_status("Вставте посилання або файл, щоб додати в чергу.", "warning")
             return {"ok": False}
+        if normalize_local_media_path(raw_url) is None and not raw_url.lower().startswith(("http://", "https://")):
+            err_msg = "Вкажіть коректне http/https посилання або локальний медіафайл."
+            self._set_status(err_msg, "warning")
+            return {"ok": False, "error": err_msg}
         item = self.make_task_from_payload(payload)
         if item.clip_enabled:
             ok_clip, clip_err = self._validate_task_clip_range(item)
@@ -2315,7 +2345,7 @@ class YoinkEngine:
     def remove_queue_item(self, item_id: int) -> dict[str, Any]:
         for idx, it in enumerate(self.download_queue):
             if it.item_id == int(item_id):
-                if it.status.startswith(QUEUE_RUNNING):
+                if self.is_downloading and it.status.startswith(QUEUE_RUNNING):
                     self._set_status("Неможливо видалити активний елемент черги.", "warning")
                     return {"ok": False}
                 self.download_queue.pop(idx)
@@ -2324,7 +2354,9 @@ class YoinkEngine:
         return {"ok": True}
 
     def clear_queue(self) -> dict[str, Any]:
-        self.download_queue = [it for it in self.download_queue if it.status.startswith(QUEUE_RUNNING)]
+        self.download_queue = [
+            it for it in self.download_queue if (self.is_downloading and it.status.startswith(QUEUE_RUNNING))
+        ]
         self._emit_queue()
         return {"ok": True}
 
@@ -2344,6 +2376,10 @@ class YoinkEngine:
             return {"ok": False}
 
         local_direct = normalize_local_media_path(raw_url) if (not run_queue_only and raw_url) else None
+        if not run_queue_only and raw_url and local_direct is None and not raw_url.lower().startswith(("http://", "https://")):
+            err_msg = "Вкажіть коректне http/https посилання або локальний медіафайл."
+            self._set_status(err_msg, "warning")
+            return {"ok": False, "error": err_msg}
         all_tasks_local = (
             (run_queue_only or local_direct is not None)
             and all(normalize_local_media_path(it.url) is not None for it in waiting_items)
@@ -2476,31 +2512,56 @@ class YoinkEngine:
         max_workers: int = 1,
         auto_copy_enabled: bool = False,
     ) -> None:
+        def _unpack_exec_res(raw: tuple[Any, ...]) -> tuple[bool, str, bool, str, str]:
+            if len(raw) >= 5:
+                return bool(raw[0]), str(raw[1]), bool(raw[2]), str(raw[3] or ""), str(raw[4] or "")
+            return bool(raw[0]), str(raw[1]), bool(raw[2]), "", ""
+
         last_success = False
         last_msg = "Завантаження завершено успішно!"
         last_already_exists = False
-        self._last_download_warning = ""
-        self._last_download_err_badge = ""
+        last_warning = ""
+        last_err_badge = ""
+        last_err_msg = ""
+        succeeded_count = 0
+        failed_count = 0
+        already_exists_count = 0
         max_workers = max(1, min(3, int(max_workers)))
 
         try:
             if direct_task is not None and not (self.cancel_requested or self.cancel_event.is_set()):
-                last_success, last_msg, last_already_exists = self._execute_single_task(
-                    ytdlp_exe, direct_task, is_queued=False, auto_copy_enabled=auto_copy_enabled
+                ok_d, msg_d, ex_d, warn_d, badge_d = _unpack_exec_res(
+                    self._execute_single_task(
+                        ytdlp_exe, direct_task, is_queued=False, auto_copy_enabled=auto_copy_enabled
+                    )
                 )
+                last_success, last_msg, last_already_exists = ok_d, msg_d, ex_d
+                if warn_d:
+                    last_warning = warn_d
+                if ok_d:
+                    succeeded_count += 1
+                    if ex_d:
+                        already_exists_count += 1
+                else:
+                    failed_count += 1
+                    last_err_msg = msg_d
+                    if badge_d:
+                        last_err_badge = badge_d
 
             while not (self.cancel_requested or self.cancel_event.is_set()):
                 waiting = [it for it in self.download_queue if it.status == QUEUE_WAITING]
                 if not waiting:
                     break
 
-                def _run_q(q_item: QueueItem) -> tuple[bool, str, bool, bool]:
+                def _run_q(q_item: QueueItem) -> tuple[bool, str, bool, str, str, bool]:
                     if self.cancel_requested or self.cancel_event.is_set() or q_item not in self.download_queue:
-                        return False, "Скасовано.", False, True
+                        return False, "Скасовано.", False, "", "", True
                     q_item.status = QUEUE_RUNNING
                     self._emit_queue()
-                    ok_i, msg_i, ex_i = self._execute_single_task(ytdlp_exe, q_item, True, auto_copy_enabled)
-                    return ok_i, msg_i, ex_i, False
+                    ok_i, msg_i, ex_i, warn_i, badge_i = _unpack_exec_res(
+                        self._execute_single_task(ytdlp_exe, q_item, True, auto_copy_enabled)
+                    )
+                    return ok_i, msg_i, ex_i, warn_i, badge_i, False
 
                 executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
                 try:
@@ -2515,9 +2576,11 @@ class YoinkEngine:
                             self._emit_queue()
                             break
                         try:
-                            ok, msg, already_ex, skipped = fut.result()
+                            ok, msg, already_ex, warn_i, badge_i, skipped = fut.result()
                         except Exception as exc:
-                            ok, msg, already_ex, skipped = False, str(exc), False, False
+                            ok, msg, already_ex, warn_i, badge_i, skipped = (
+                                False, str(exc), False, "", type(exc).__name__, False
+                            )
                         if skipped:
                             continue
                         if self.cancel_requested or self.cancel_event.is_set():
@@ -2527,22 +2590,51 @@ class YoinkEngine:
                         item.status = QUEUE_DONE if ok else QUEUE_ERROR
                         self._emit_queue()
                         last_success, last_msg, last_already_exists = ok, msg, already_ex
+                        if warn_i:
+                            last_warning = warn_i
+                        if ok:
+                            succeeded_count += 1
+                            if already_ex:
+                                already_exists_count += 1
+                        else:
+                            failed_count += 1
+                            last_err_msg = msg
+                            if badge_i:
+                                last_err_badge = badge_i
                 finally:
                     executor.shutdown(wait=True, cancel_futures=True)
+
+            if not (self.cancel_requested or self.cancel_event.is_set()):
+                if failed_count > 0 and succeeded_count > 0:
+                    last_success = False
+                    last_already_exists = False
+                    suffix = f" Остання помилка: {last_err_msg}" if last_err_msg else ""
+                    last_msg = f"Черга завершена частково: успішно {succeeded_count}, помилок {failed_count}.{suffix}"
+                    if not last_err_badge:
+                        last_err_badge = f"Помилок: {failed_count}"
+                elif failed_count > 0:
+                    last_success = False
+                    last_already_exists = False
+                    last_msg = last_err_msg or last_msg
+                elif succeeded_count > 1:
+                    last_success = True
+                    last_already_exists = already_exists_count == succeeded_count
+                    if not last_already_exists:
+                        last_msg = f"Чергу завершено успішно ({succeeded_count} завдань)!"
         except Exception as exc:
             self._debug_log("DOWNLOAD_EXC", f"Неочікуваний збій воркера: {traceback.format_exc()}")
             last_success = False
             last_msg = f"Внутрішня помилка завантаження: {exc}"
             last_already_exists = False
-            self._last_download_warning = ""
-            self._last_download_err_badge = type(exc).__name__
+            last_warning = ""
+            last_err_badge = type(exc).__name__
         finally:
             self._finish_download(
                 last_success,
                 last_msg,
                 last_already_exists,
-                self._last_download_warning,
-                self._last_download_err_badge,
+                last_warning,
+                last_err_badge,
             )
 
     def _finish_download(
@@ -2554,6 +2646,14 @@ class YoinkEngine:
         error_badge: str = "",
     ) -> None:
         was_cancelled = self.cancel_requested or self.cancel_event.is_set()
+        # Reset any lingering QUEUE_RUNNING items after all workers have exited
+        reset_any = False
+        for it in self.download_queue:
+            if it.status.startswith(QUEUE_RUNNING):
+                it.status = QUEUE_WAITING
+                reset_any = True
+        if reset_any:
+            self._emit_queue()
         # Спочатку прибирання, потім дозвіл на новий запуск
         self._cleanup_session_junk(preserve_active_preview=True)
         self.is_downloading = False
@@ -2695,8 +2795,6 @@ class YoinkEngine:
 
         os.makedirs(task.output_dir, exist_ok=True)
         self._session_output_dirs.add(task.output_dir)
-        self._last_download_warning = ""
-        self._last_download_err_badge = ""
         out_dir_path = Path(task.output_dir)
 
         info_loc, _, _, _, _ = inspect_local_media_file(str(src_path), ffprobe_exe=find_ffprobe(), ffmpeg_exe=None)
@@ -2925,8 +3023,6 @@ class YoinkEngine:
     def _execute_suno_task(self, task: QueueItem, is_queued: bool, auto_copy_enabled: bool = False) -> tuple[bool, str, bool]:
         os.makedirs(task.output_dir, exist_ok=True)
         self._session_output_dirs.add(task.output_dir)
-        self._last_download_warning = ""
-        self._last_download_err_badge = ""
         ffmpeg_exe = self.ffmpeg_path or find_ffmpeg()
         if not ffmpeg_exe:
             return False, "Для завантаження треків Suno потрібен FFmpeg.", False
@@ -3094,8 +3190,6 @@ class YoinkEngine:
             return False, "Скасовано.", False
         os.makedirs(task.output_dir, exist_ok=True)
         self._session_output_dirs.add(task.output_dir)
-        self._last_download_warning = ""
-        self._last_download_err_badge = ""
 
         self._emit_progress(0.0, indeterminate=True, stats="Галерея", force=True)
         self._log("─" * 56)
@@ -3165,17 +3259,19 @@ class YoinkEngine:
                     return False, humanize_ytdlp_error(raw_err, url=task.url), False
                 return False, f"Не вдалося завантажити зображення ({format_log_tail(err_tail, 2) or f'код {rc}'}).", False
 
-            primary = str(moved[0])
-            self._enable_post_download(primary)
             if len(moved) == 1:
+                primary = str(moved[0])
+                self._enable_post_download(primary)
                 self._handle_post_download_cache(primary, auto_copy_enabled)
                 self.add_to_history(moved[0].stem, task.url, "🖼 Зображення", primary)
                 self._log(f"✓ Збережено зображення: {moved[0].name}")
                 return True, f"Зображення збережено: {moved[0].name}", False
 
             assert created_sub is not None
-            self._handle_post_download_cache(primary, auto_copy_enabled, allow_auto_copy=False)
-            self.add_to_history(f"{created_sub.name} ({len(moved)} фото)", task.url, f"🖼 Галерея ({len(moved)})", primary)
+            gallery_dir = str(created_sub)
+            self._enable_post_download(gallery_dir)
+            self._handle_post_download_cache(gallery_dir, auto_copy_enabled, allow_auto_copy=False)
+            self.add_to_history(f"{created_sub.name} ({len(moved)} фото)", task.url, f"🖼 Галерея ({len(moved)})", gallery_dir)
             self._log(f"✓ Збережено {len(moved)} фото в підпапку: {created_sub}")
             return True, f"Галерею збережено ({len(moved)} фото) у папку «{created_sub.name}»!", False
         except Exception as exc:
@@ -3189,22 +3285,25 @@ class YoinkEngine:
 
     def _execute_single_task(
         self, ytdlp_exe: Path, task: QueueItem, is_queued: bool, auto_copy_enabled: bool = False
-    ) -> tuple[bool, str, bool]:
+    ) -> tuple[bool, str, bool, str, str]:
         if self.cancel_requested or self.cancel_event.is_set():
-            return False, "Скасовано.", False
+            return False, "Скасовано.", False, "", ""
 
         local_src = normalize_local_media_path(task.url)
         if local_src is not None:
-            return self._execute_local_media_task(local_src, task, is_queued, auto_copy_enabled)
+            ok_l, msg_l, ex_l = self._execute_local_media_task(local_src, task, is_queued, auto_copy_enabled)
+            return ok_l, msg_l, ex_l, "", ""
         if is_suno_url(task.url):
-            return self._execute_suno_task(task, is_queued, auto_copy_enabled)
+            ok_s, msg_s, ex_s = self._execute_suno_task(task, is_queued, auto_copy_enabled)
+            return ok_s, msg_s, ex_s, "", ""
         if is_direct_gallery_url(task.url):
-            return self._execute_gallery_task(task, is_queued, auto_copy_enabled)
+            ok_g, msg_g, ex_g = self._execute_gallery_task(task, is_queued, auto_copy_enabled)
+            return ok_g, msg_g, ex_g, "", ""
 
         os.makedirs(task.output_dir, exist_ok=True)
         self._session_output_dirs.add(task.output_dir)
-        self._last_download_warning = ""
-        self._last_download_err_badge = ""
+        task_warning = ""
+        task_err_badge = ""
 
         try:
             pre_existing = set(os.listdir(task.output_dir))
@@ -3364,11 +3463,11 @@ class YoinkEngine:
 
         att = _run_attempt(embed_thumb=True, hw_enc=section_hw_enc)
         if att["launch_error"]:
-            return False, str(att["launch_error"]), False
+            return False, str(att["launch_error"]), False, task_warning, task_err_badge
         if self.cancel_requested or self.cancel_event.is_set():
             time.sleep(0.25)
             self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
-            return False, "Скасовано. Тимчасові файли видалено.", False
+            return False, "Скасовано. Тимчасові файли видалено.", False, task_warning, task_err_badge
 
         rc = int(att["return_code"])
         already_dl = bool(att["already_downloaded"])
@@ -3393,11 +3492,11 @@ class YoinkEngine:
             section_hw_enc = None
             att_cpu = _run_attempt(embed_thumb=True, hw_enc=None)
             if att_cpu["launch_error"]:
-                return False, str(att_cpu["launch_error"]), False
+                return False, str(att_cpu["launch_error"]), False, task_warning, task_err_badge
             if self.cancel_requested or self.cancel_event.is_set():
                 time.sleep(0.25)
                 self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
-                return False, "Скасовано. Тимчасові файли видалено.", False
+                return False, "Скасовано. Тимчасові файли видалено.", False, task_warning, task_err_badge
             rc = int(att_cpu["return_code"])
             already_dl = bool(att_cpu["already_downloaded"])
             cookie_locked = bool(att_cpu["chrome_cookie_locked"])
@@ -3411,7 +3510,7 @@ class YoinkEngine:
             assembled = self._resolve_fresh_assembled_file(task.output_dir, pre_existing, det_file, start_time, task_stems)
             if assembled:
                 self._log(f"⚠ Помилка обкладинки, але файл успішно зібрано: {Path(assembled).name}")
-                self._last_download_warning = f"Preprocessing (код {rc})"
+                task_warning = f"Preprocessing (код {rc})"
                 det_file = assembled
                 rc = 0
             else:
@@ -3419,10 +3518,10 @@ class YoinkEngine:
                 self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
                 att2 = _run_attempt(embed_thumb=False, hw_enc=section_hw_enc)
                 if att2["launch_error"]:
-                    return False, str(att2["launch_error"]), False
+                    return False, str(att2["launch_error"]), False, task_warning, task_err_badge
                 if self.cancel_requested or self.cancel_event.is_set():
                     self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
-                    return False, "Скасовано.", False
+                    return False, "Скасовано.", False, task_warning, task_err_badge
                 rc = int(att2["return_code"])
                 already_dl = bool(att2["already_downloaded"])
                 cookie_locked = bool(att2["chrome_cookie_locked"])
@@ -3431,11 +3530,11 @@ class YoinkEngine:
                 recent_out = att2["recent_output"]
                 err_combined = "\n".join(recent_out)
                 if rc == 0:
-                    self._last_download_warning = "обкладинку пропущено"
+                    task_warning = "обкладинку пропущено"
                 elif is_preprocessing_conversion_error(err_combined):
                     assembled2 = self._resolve_fresh_assembled_file(task.output_dir, pre_existing, det_file, start_time, task_stems)
                     if assembled2:
-                        self._last_download_warning = f"Preprocessing (код {rc})"
+                        task_warning = f"Preprocessing (код {rc})"
                         det_file = assembled2
                         rc = 0
 
@@ -3467,18 +3566,25 @@ class YoinkEngine:
             if not already_dl:
                 self.add_to_history(det_title or task.url, task.url, format_task_badge(task), final_file)
             if already_dl and not task.allow_overwrite:
-                return True, "Файл уже існує в папці (увімкніть «Перезаписувати існуючі», щоб завантажити знову)", True
-            return True, "Завантаження завершено успішно!", False
+                return True, "Файл уже існує в папці (увімкніть «Перезаписувати існуючі», щоб завантажити знову)", True, task_warning, ""
+            return True, "Завантаження завершено успішно!", False, task_warning, ""
 
         self._cleanup_temp_files(task.output_dir, pre_existing, start_time, task_stems)
         err_combined = "\n".join(recent_out)
-        self._last_download_err_badge = summarize_ytdlp_error_badge(err_combined, return_code=rc, chrome_cookie_locked=cookie_locked)
+        task_err_badge = summarize_ytdlp_error_badge(err_combined, return_code=rc, chrome_cookie_locked=cookie_locked)
         if cookie_locked:
-            return False, CHROME_COOKIE_LOCK_HINT, False
+            return False, CHROME_COOKIE_LOCK_HINT, False, task_warning, task_err_badge
         if should_fallback_to_gallery_dl(err_combined, task.url):
             self._log("🖼 yt-dlp не знайшов відеопотоку — перехід на gallery-dl.exe...")
-            return self._execute_gallery_task(task, is_queued, auto_copy_enabled)
-        return False, humanize_ytdlp_error(err_combined, url=task.url) if recent_out else f"yt-dlp завершився з кодом {rc}", False
+            ok_g, msg_g, ex_g = self._execute_gallery_task(task, is_queued, auto_copy_enabled)
+            return ok_g, msg_g, ex_g, "", ""
+        return (
+            False,
+            humanize_ytdlp_error(err_combined, url=task.url) if recent_out else f"yt-dlp завершився з кодом {rc}",
+            False,
+            task_warning,
+            task_err_badge,
+        )
 
     def _convert_clip_to_gif(self, input_video: str, ffmpeg_exe: str) -> str | None:
         self._emit_progress(90.0, indeterminate=True, stats="GIF", force=True)
@@ -3709,6 +3815,9 @@ class YoinkEngine:
 
     def copy_last_file(self, filepath: str = "") -> dict[str, Any]:
         target = filepath or self.last_downloaded_file or ""
+        if target and os.path.isdir(target):
+            self._set_status("Для галереї відкрийте папку («Показати файл»).", "warning")
+            return {"ok": False}
         if not target or not os.path.isfile(target):
             self._set_status("Файл не знайдено на диску.", "warning")
             return {"ok": False}
@@ -3722,6 +3831,9 @@ class YoinkEngine:
 
     def send_to_telegram(self, filepath: str = "") -> dict[str, Any]:
         target = filepath or self.last_downloaded_file or ""
+        if target and os.path.isdir(target):
+            self._set_status("Для галереї відкрийте папку («Показати файл»).", "warning")
+            return {"ok": False}
         if not target or not os.path.isfile(target):
             self._set_status("Файл не знайдено на диску.", "warning")
             return {"ok": False}
@@ -3911,7 +4023,12 @@ class YoinkEngine:
     def cancel_install_update(self) -> None:
         self._update_cancel_event.set()
 
-    def start_install_update(self, on_ready_bat: Callable[[Path], None]) -> dict[str, Any]:
+    def start_install_update(
+        self,
+        on_ready_bat: Callable[[Path], None],
+        *,
+        webview_storage_dir: Path | None = None,
+    ) -> dict[str, Any]:
         info = self._latest_update_info
         if info is None:
             return {"ok": False, "error": "Немає даних релізу."}
@@ -3975,6 +4092,7 @@ class YoinkEngine:
                 self._emit("update_progress", {"fraction": 0.95, "text": "Перевірка цілісності ZIP та розпакування...", "done": False, "error": "", "cancelled": False})
                 app_dir = get_app_dir()
                 payload_root = extract_and_prepare_update_stage(zip_path, stage_dir, app_dir)
+                effective_wv_dir = webview_storage_dir or self._webview_storage_dir or get_webview_storage_dir()
                 bat_script = build_apply_update_bat_script(
                     old_pid=os.getpid(),
                     stage_dir=stage_dir,
@@ -3983,7 +4101,7 @@ class YoinkEngine:
                     zip_path=zip_path,
                     relaunch=True,
                     kill_host=True,
-                    webview_storage_dir=get_webview_storage_dir(),
+                    webview_storage_dir=effective_wv_dir,
                 )
                 bat_path.write_bytes(bat_script.encode("utf-8"))
                 self._emit("update_progress", {"fraction": 1.0, "text": "Оновлення готове! Перезапуск YoinkDL...", "done": True, "error": "", "cancelled": False})

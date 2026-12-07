@@ -1,5 +1,5 @@
 """
-YoinkDL v11.3 — Легкий автономний Native Messaging Host (com.yoinkdl.host) для Chrome / Opera / Opera GX / Edge.
+YoinkDL v11.4 — Легкий автономний Native Messaging Host (com.yoinkdl.host) для Chrome / Opera / Opera GX / Edge.
 ВАЖЛИВО: Використовує ВИКЛЮЧНО стандартну бібліотеку Python та yoinkdl_shared.py
 (0 імпортів tkinter / customtkinter / webview / PIL), щоб холодний старт займав < 0.1 с.
 """
@@ -379,7 +379,8 @@ class StandaloneDownloadManager:
             )
             return
 
-        if ok and final_file and os.path.isfile(final_file):
+        if ok and final_file and os.path.exists(final_file):
+            is_regular_file = os.path.isfile(final_file)
             fmt_badge = (
                 "MP3 320k"
                 if fmt == "mp3"
@@ -393,7 +394,8 @@ class StandaloneDownloadManager:
             copied_to_clipboard = False
             result_msg = msg
             if in_cache:
-                copied_to_clipboard = bool(copy_file_to_clipboard_cf_hdrop(final_file))
+                if is_regular_file and bool(cfg.get("cache_auto_copy", True)):
+                    copied_to_clipboard = bool(copy_file_to_clipboard_cf_hdrop(final_file))
                 try:
                     ttl_raw = cfg.get("cache_ttl_hours", CACHE_DEFAULT_TTL_HOURS)
                     ttl_h = (
@@ -417,11 +419,14 @@ class StandaloneDownloadManager:
                     )
                 except Exception as exc:
                     debug_log("CACHE_PRUNE_ERR", f"{exc}")
-                result_msg = (
-                    "У кеші · скопійовано в буфер (Ctrl+V)"
-                    if copied_to_clipboard
-                    else "У кеші · натисніть «Копіювати» (Ctrl+V)"
-                )
+                if not is_regular_file:
+                    result_msg = "Галерея у кеші · натисніть «Зберегти в папку»"
+                elif copied_to_clipboard:
+                    result_msg = "У кеші · скопійовано в буфер (Ctrl+V)"
+                else:
+                    result_msg = "У кеші · натисніть «Копіювати» (Ctrl+V)"
+            elif is_regular_file and not already_ex and bool(cfg.get("auto_copy_clipboard", False)):
+                copied_to_clipboard = bool(copy_file_to_clipboard_cf_hdrop(final_file))
 
             debug_log("DL_OK", f"id={req_id} in_cache={in_cache} copied={copied_to_clipboard} file={final_file}")
             send_nm_message(
@@ -606,7 +611,7 @@ class StandaloneDownloadManager:
         tmp_gal = Path(tempfile.mkdtemp(prefix=f"yoinkdl_hgal_{os.getpid()}_"))
         cmd = [str(gdl_exe), "--no-colors", "-D", str(tmp_gal), "--range", "1-50"]
         cmd.extend(build_cookies_args(c_browser, c_file))
-        cmd.append(url)
+        cmd.extend(["--", url])
 
         proc: subprocess.Popen | None = None
         tail: deque[str] = deque(maxlen=10)
@@ -715,7 +720,7 @@ class StandaloneDownloadManager:
                     dst_i.unlink(missing_ok=True)
                 shutil.move(str(sf), str(dst_i))
                 moved.append(dst_i)
-            return True, f"Галерею збережено ({len(moved)} фото)!", str(moved[0]), f"{sub.name} ({len(moved)} фото)", False
+            return True, f"Галерею збережено ({len(moved)} фото)!", str(sub), f"{sub.name} ({len(moved)} фото)", False
         except Exception as exc:
             if proc is not None and proc.poll() is None:
                 kill_process_tree(proc)
@@ -832,7 +837,7 @@ class StandaloneDownloadManager:
                 ]
             )
 
-        cmd.append(url)
+        cmd.extend(["--", url])
 
         recent_lines: deque[str] = deque(maxlen=15)
         detected_filepath: str | None = None

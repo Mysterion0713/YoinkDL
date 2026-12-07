@@ -36,7 +36,7 @@ if sys.platform == "win32":
 
 
 APP_NAME = "YoinkDL"
-APP_VERSION = "11.3"
+APP_VERSION = "11.4"
 GITHUB_REPO = "Mysterion0713/YoinkDL"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -471,6 +471,14 @@ def is_pid_running(pid: int) -> bool:
             return False
     try:
         kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.GetLastError.argtypes = []
+        kernel32.GetLastError.restype = wintypes.DWORD
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
         ERROR_ACCESS_DENIED = 5
@@ -1065,7 +1073,7 @@ def build_gallery_dl_command(
     if not allow_playlist:
         cmd.extend(["--range", "1-50"])
     cmd.extend(build_cookies_args(cookies_browser, cookies_file))
-    cmd.append(url)
+    cmd.extend(["--", url])
     return cmd
 
 
@@ -1215,7 +1223,7 @@ def inspect_gallery_dl_metadata(
         "--dump-json",
     ]
     cmd.extend(build_cookies_args(cookies_browser, cookies_file))
-    cmd.append(url)
+    cmd.extend(["--", url])
     try:
         res = subprocess.run(
             cmd,
@@ -2247,6 +2255,8 @@ def set_clipboard_text(text: str) -> bool:
     kernel32.GlobalLock.restype = ctypes.c_void_p
     kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
     kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
 
     raw = (str(text or "") + "\0").encode("utf-16-le")
     for _ in range(5):
@@ -2258,12 +2268,16 @@ def set_clipboard_text(text: str) -> bool:
                     return False
                 ptr = kernel32.GlobalLock(hmem)
                 if not ptr:
+                    kernel32.GlobalFree(hmem)
                     return False
                 try:
                     ctypes.memmove(ptr, raw, len(raw))
                 finally:
                     kernel32.GlobalUnlock(hmem)
-                return bool(user32.SetClipboardData(CF_UNICODETEXT, hmem))
+                if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+                    kernel32.GlobalFree(hmem)
+                    return False
+                return True
             finally:
                 user32.CloseClipboard()
         time.sleep(0.03)
@@ -2315,9 +2329,12 @@ def copy_file_to_clipboard_cf_hdrop(filepath: str) -> bool:
                         break
                     time.sleep(0.02)
                 if opened:
-                    user32.EmptyClipboard()
-                    res = user32.SetClipboardData(CF_HDROP, h_global)
-                    user32.CloseClipboard()
+                    res = None
+                    try:
+                        user32.EmptyClipboard()
+                        res = user32.SetClipboardData(CF_HDROP, h_global)
+                    finally:
+                        user32.CloseClipboard()
                     if res:
                         return True
             kernel32.GlobalFree(h_global)
@@ -2496,6 +2513,21 @@ def focus_telegram_window() -> bool:
 
             kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
             kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+            kernel32.Process32FirstW.restype = wintypes.BOOL
+            kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+            kernel32.Process32NextW.restype = wintypes.BOOL
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.LPWSTR,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
             h_snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
             if not h_snap or h_snap == wintypes.HANDLE(-1).value:
                 return ""
@@ -2764,9 +2796,22 @@ def _normalize_protected_paths(protected_paths: set[str] | None) -> set[str]:
         if not s:
             continue
         normed.add(_norm_abs_path(s))
+        p_obj = Path(s)
         try:
-            normed.add(os.path.normcase(str(Path(s).resolve(strict=False))))
+            normed.add(os.path.normcase(str(p_obj.resolve(strict=False))))
         except Exception:
+            pass
+        # If a protected entry is a directory (e.g. a cached multi-photo gallery folder),
+        # explicitly protect the directory itself and all nested files inside it.
+        try:
+            if p_obj.is_dir():
+                for child in p_obj.rglob("*"):
+                    try:
+                        normed.add(_norm_abs_path(child))
+                        normed.add(os.path.normcase(str(child.resolve(strict=False))))
+                    except Exception:
+                        continue
+        except OSError:
             pass
     return normed
 
@@ -2830,11 +2875,13 @@ def get_media_cache_stats() -> dict[str, int]:
     return {"count": count, "bytes": total_bytes}
 
 
-def _cleanup_empty_cache_subdirs(cache_dir: Path) -> None:
+def _cleanup_empty_cache_subdirs(cache_dir: Path, protected_norm: set[str] | None = None) -> None:
     try:
         dirs = [p for p in cache_dir.rglob("*") if p.is_dir()]
         dirs.sort(key=lambda p: len(p.parts), reverse=True)
         for d in dirs:
+            if protected_norm and _is_path_protected(d, protected_norm):
+                continue
             try:
                 d.rmdir()
             except OSError:
@@ -2918,7 +2965,7 @@ def prune_media_cache(
         except OSError:
             continue
 
-    _cleanup_empty_cache_subdirs(cache_dir)
+    _cleanup_empty_cache_subdirs(cache_dir, protected_norm)
     return {
         "removed": removed,
         "freed_bytes": freed_bytes,

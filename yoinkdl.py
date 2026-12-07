@@ -1,5 +1,5 @@
 """
-YoinkDL v11.3 — Edge WebView2 (PyWebView) Desktop Shell.
+YoinkDL v11.4 — Edge WebView2 (PyWebView) Desktop Shell.
 All business logic, yt-dlp/FFmpeg/gallery-dl pipelines, tray controller,
 IPC server, and GitHub updater live in yoinkdl_core.py.
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+from ctypes import wintypes
 import hashlib
 import json
 import os
@@ -348,28 +349,49 @@ def _get_window_hwnd(window: Any) -> int:
         return 0
 
 
-def _apply_win32_window_icon(hwnd: int, ico_path: Path) -> tuple[int, int]:
-    """Apply crisp small + big icons to native Win32 HWND via WM_SETICON."""
-    if sys.platform != "win32" or not hwnd or not ico_path.is_file():
-        return (0, 0)
+def _destroy_win32_icons(handles: tuple[int, int]) -> None:
+    """Safely release previously loaded Win32 HICON handles."""
+    if sys.platform != "win32":
+        return
     try:
         user32 = ctypes.windll.user32
-        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
+        seen: set[int] = set()
+        for h in handles:
+            if h and h not in seen:
+                seen.add(h)
+                user32.DestroyIcon(h)
+    except Exception:
+        pass
+
+
+def _apply_win32_window_icon(
+    hwnd: int, ico_path: Path, prev_handles: tuple[int, int] = (0, 0)
+) -> tuple[int, int]:
+    """Apply crisp small + big icons to native Win32 HWND via WM_SETICON."""
+    if sys.platform != "win32" or not hwnd or not ico_path.is_file():
+        return prev_handles
+    try:
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.restype = wintypes.HANDLE
         user32.LoadImageW.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_wchar_p,
-            ctypes.c_uint,
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
             ctypes.c_int,
             ctypes.c_int,
-            ctypes.c_uint,
+            wintypes.UINT,
         ]
-        user32.SendMessageW.restype = ctypes.c_longlong
+        user32.SendMessageW.restype = ctypes.c_ssize_t
         user32.SendMessageW.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_size_t,
-            ctypes.c_void_p,
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
         ]
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
         cx_big = user32.GetSystemMetrics(SM_CXICON) or 32
         cy_big = user32.GetSystemMetrics(SM_CYICON) or 32
         cx_small = user32.GetSystemMetrics(SM_CXSMICON) or 16
@@ -381,9 +403,13 @@ def _apply_win32_window_icon(hwnd: int, ico_path: Path) -> tuple[int, int]:
             user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
         if h_small:
             user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
-        return (int(h_small or 0), int(h_big or 0))
+        new_handles = (int(h_small or 0), int(h_big or 0))
+        old_to_free = tuple(h for h in prev_handles if h and h not in new_handles)
+        if old_to_free:
+            _destroy_win32_icons((old_to_free[0], old_to_free[1] if len(old_to_free) > 1 else 0))
+        return new_handles
     except Exception:
-        return (0, 0)
+        return prev_handles
 
 
 def _force_foreground_hwnd(hwnd: int) -> None:
@@ -393,6 +419,23 @@ def _force_foreground_hwnd(hwnd: int) -> None:
     try:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
         else:
@@ -418,7 +461,10 @@ def _is_hwnd_maximized(hwnd: int) -> bool:
     if sys.platform != "win32" or not hwnd:
         return False
     try:
-        return bool(ctypes.windll.user32.IsZoomed(hwnd))
+        user32 = ctypes.windll.user32
+        user32.IsZoomed.argtypes = [wintypes.HWND]
+        user32.IsZoomed.restype = wintypes.BOOL
+        return bool(user32.IsZoomed(hwnd))
     except Exception:
         return False
 
@@ -620,7 +666,10 @@ class YoinkBridgeApi:
         return self._engine.check_updates_manual()
 
     def install_update(self) -> dict[str, Any]:
-        return self._engine.start_install_update(on_ready_bat=self._shell.launch_update_bat_and_exit)
+        return self._engine.start_install_update(
+            on_ready_bat=self._shell.launch_update_bat_and_exit,
+            webview_storage_dir=self._shell._webview_storage_dir,
+        )
 
     def cancel_update(self) -> dict[str, Any]:
         self._engine.cancel_install_update()
@@ -775,6 +824,7 @@ class YoinkWebViewShell:
         self._last_drop_ts = 0.0
         self._last_drop_val = ""
         self._drop_bound = False
+        self._webview_storage_dir: Path | None = None
 
         self.engine = YoinkEngine(emit_cb=self._enqueue_event)
         self.api = YoinkBridgeApi(self)
@@ -888,7 +938,7 @@ class YoinkWebViewShell:
             return
         hwnd = _get_window_hwnd(win)
         if hwnd:
-            self._icon_handles = _apply_win32_window_icon(hwnd, ico_path)
+            self._icon_handles = _apply_win32_window_icon(hwnd, ico_path, self._icon_handles)
 
     def _bind_dom_drop(self) -> None:
         if self._drop_bound or self._window is None:
@@ -1013,9 +1063,8 @@ class YoinkWebViewShell:
 
     def _handle_ipc_add_to_queue(self, url: str, mode: str, to_cache: bool = False) -> int:
         fields = resolve_external_mode(mode, str(self.engine.config.get("audio_quality") or ""))
-        payload: dict[str, Any] = {"url": url, **fields}
+        payload: dict[str, Any] = {"url": url, **fields, "save_to_cache": bool(to_cache)}
         if to_cache:
-            payload["save_to_cache"] = True
             payload["output_dir"] = str(get_media_cache_dir(create=True))
         res = self.engine.add_to_queue(payload)
         return int(res.get("count") or len(self.engine.download_queue))
@@ -1031,7 +1080,10 @@ class YoinkWebViewShell:
         except Exception:
             hwnd = _get_window_hwnd(win)
             if hwnd and sys.platform == "win32":
-                ctypes.windll.user32.ShowWindow(hwnd, SW_HIDE)
+                user32 = ctypes.windll.user32
+                user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+                user32.ShowWindow.restype = wintypes.BOOL
+                user32.ShowWindow(hwnd, SW_HIDE)
 
     def restore_from_tray(self) -> None:
         win = self._window
@@ -1176,7 +1228,9 @@ class YoinkWebViewShell:
                 si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                 si.wShowWindow = SW_HIDE
                 popen_kwargs["startupinfo"] = si
-            subprocess.Popen(["cmd.exe", "/c", str(bat_path)], **popen_kwargs)
+                subprocess.Popen(f'cmd.exe /d /s /c ""{bat_path}""', **popen_kwargs)
+            else:
+                subprocess.Popen(["cmd.exe", "/c", str(bat_path)], **popen_kwargs)
         except Exception:
             pass
         self._schedule_hard_exit(0.25)
@@ -1240,6 +1294,8 @@ class YoinkWebViewShell:
                 ascii_base = _ASCII_RUNTIME_ROOT or _pick_writable_ascii_runtime_root()
                 if ascii_base is not None:
                     storage_dir = ascii_base / "WebView2_cache"
+        self._webview_storage_dir = storage_dir
+        self.engine.set_webview_storage_dir(storage_dir)
         start_kwargs: dict[str, Any] = {
             "func": self._on_webview_started,
             "gui": "edgechromium",

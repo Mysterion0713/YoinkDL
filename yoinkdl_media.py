@@ -1224,6 +1224,6 @@ def build_ytdlp_download_command(
         pp_arg = "Merger+ffmpeg:-an -movflags +faststart" if task.mute_audio else "Merger+ffmpeg:-movflags +faststart"
         cmd.extend(["-f", fmt, "-S", YTDLP_VIDEO_SORT_SPEC, "--merge-output-format", "mp4", "--postprocessor-args", pp_arg])
 
-    cmd.append(task.url)
+    cmd.extend(["--", task.url])
     return cmd
 

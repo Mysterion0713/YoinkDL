@@ -107,7 +107,8 @@
   function parseTimecode(raw) {
     const s = String(raw || "").trim().replace(",", ".");
     if (!s) return null;
-    const parts = s.split(":");
+    const parts = s.split(":").map((p) => p.trim());
+    if (parts.some((p) => p === "")) return null;
     if (parts.length === 1) {
       const n = Number(parts[0]);
       return Number.isFinite(n) && n >= 0 ? n : null;
@@ -115,7 +116,7 @@
     if (parts.length === 2) {
       const m = Number(parts[0]);
       const sec = Number(parts[1]);
-      if (Number.isFinite(m) && Number.isFinite(sec) && m >= 0 && sec >= 0) {
+      if (Number.isInteger(m) && Number.isFinite(sec) && m >= 0 && sec >= 0 && sec < 60) {
         return m * 60 + sec;
       }
       return null;
@@ -124,7 +125,16 @@
       const h = Number(parts[0]);
       const m = Number(parts[1]);
       const sec = Number(parts[2]);
-      if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(sec) && h >= 0 && m >= 0 && sec >= 0) {
+      if (
+        Number.isInteger(h) &&
+        Number.isInteger(m) &&
+        Number.isFinite(sec) &&
+        h >= 0 &&
+        m >= 0 &&
+        m < 60 &&
+        sec >= 0 &&
+        sec < 60
+      ) {
         return h * 3600 + m * 60 + sec;
       }
       return null;
