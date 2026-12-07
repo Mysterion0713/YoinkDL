@@ -116,6 +116,7 @@ from yoinkdl_shared import (  # noqa: F401
     build_cookies_args,
     build_gallery_dl_command,
     build_js_runtime_args,
+    build_thumbnail_fetch_candidates,
     clean_title_string,
     copy_file_to_clipboard_cf_hdrop,
     derive_gallery_folder_name,
@@ -136,6 +137,7 @@ from yoinkdl_shared import (  # noqa: F401
     format_clip_short_duration,
     format_clip_timecode,
     format_duration,
+    format_gallery_count_label,
     format_log_tail,
     format_task_badge,
     get_app_dir,
@@ -147,7 +149,9 @@ from yoinkdl_shared import (  # noqa: F401
     get_gallery_dl_exe_path,
     get_history_path,
     get_ipc_runtime_path,
+    get_webview_storage_dir,
     get_ytdlp_exe_path,
+    inspect_gallery_dl_metadata,
     is_audio_mode,
     is_direct_gallery_url,
     is_newer_version,
@@ -1191,6 +1195,87 @@ class YoinkEngine:
         ).start()
         return {"ok": True, "url": url, "req_id": req_id}
 
+    def _build_gallery_preview_info(
+        self,
+        url: str,
+        *,
+        cookies_browser: str = COOKIES_NONE,
+        cookies_file: str = "",
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Отримує прев'ю-метадані фото-поста/галереї через gallery-dl (або повертає базову картку)."""
+        gdl_exe = find_gallery_dl_exe()
+        if gdl_exe is not None:
+            parsed, err_txt = inspect_gallery_dl_metadata(
+                gdl_exe,
+                url,
+                cookies_browser=cookies_browser,
+                cookies_file=cookies_file,
+                timeout_sec=12.0,
+            )
+            if parsed is not None:
+                return parsed, ""
+            low_err = (err_txt or "").lower()
+            if (
+                is_chrome_cookie_lock_error(err_txt)
+                or "blocked by network security" in low_err
+                or "authentication" in low_err
+                or "login required" in low_err
+                or "http error 401" in low_err
+                or "http error 403" in low_err
+            ):
+                return None, humanize_ytdlp_error(err_txt, url=url)
+
+        gal_title = derive_gallery_folder_name(url)
+        return (
+            {
+                "id": gal_title,
+                "title": gal_title,
+                "uploader": "Фото-галерея / Зображення (gallery-dl)",
+                "duration": 0.0,
+                "webpage_url": url,
+                "_is_gallery": True,
+            },
+            "",
+        )
+
+    def _fetch_thumbnail_image_bytes(
+        self,
+        info: dict[str, Any],
+        webpage_url: str = "",
+        *,
+        prefer_largest: bool = False,
+        max_size: tuple[int, int] | None = None,
+        timeout: float = 8.0,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[bytes | None, Any | None]:
+        """Завантажує першу доступну обкладинку зі списку кандидатів (із браузерними заголовками та fallback)."""
+        candidates = build_thumbnail_fetch_candidates(
+            info, webpage_url=webpage_url, prefer_largest=prefer_largest
+        )
+        if not candidates:
+            return None, None
+        Image, _ = _get_pil()
+        for cand_url, cand_headers in candidates:
+            if cancel_check is not None and cancel_check():
+                return None, None
+            try:
+                req = urllib.request.Request(cand_url, headers=cand_headers)
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw_bytes = resp.read()
+                if not raw_bytes:
+                    continue
+                if cancel_check is not None and cancel_check():
+                    return None, None
+                if Image is not None:
+                    im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                    if max_size is not None:
+                        im.thumbnail(max_size, Image.Resampling.LANCZOS)
+                    return raw_bytes, im
+                return raw_bytes, None
+            except Exception:
+                continue
+        return None, None
+
     def _inspect_url_worker(
         self,
         req_id: int,
@@ -1218,17 +1303,24 @@ class YoinkEngine:
                 return
 
             if is_direct_gallery_url(url):
-                gal_title = derive_gallery_folder_name(url)
-                info_gal: dict[str, Any] = {
-                    "id": gal_title,
-                    "title": gal_title,
-                    "uploader": "Фото-галерея / Зображення (gallery-dl)",
-                    "duration": 0.0,
-                    "webpage_url": url,
-                    "_is_gallery": True,
-                }
+                info_gal, gal_err = self._build_gallery_preview_info(
+                    url, cookies_browser=cookies_browser, cookies_file=cookies_file
+                )
+                if req_id != self._inspect_req_id:
+                    return
+                if info_gal is None:
+                    self._finish_inspect_error(req_id, gal_err or "Не вдалося отримати дані галереї.")
+                    return
+                _, pil_gal = self._fetch_thumbnail_image_bytes(
+                    info_gal,
+                    url,
+                    prefer_largest=False,
+                    max_size=(224, 128),
+                    timeout=7.0,
+                    cancel_check=lambda: req_id != self._inspect_req_id,
+                )
                 if req_id == self._inspect_req_id:
-                    self._finish_inspect_success(req_id, url, info_gal, None, None, None, {}, False)
+                    self._finish_inspect_success(req_id, url, info_gal, pil_gal, None, None, {}, False)
                 return
 
             info: dict[str, Any] | None = None
@@ -1276,16 +1368,24 @@ class YoinkEngine:
                 if ret_code != 0 or not (out_str or "").strip():
                     err_text = (err_str or "").strip()
                     if should_fallback_to_gallery_dl(err_text or out_str or "", url):
-                        gal_title = derive_gallery_folder_name(url)
-                        info_fb: dict[str, Any] = {
-                            "id": gal_title,
-                            "title": gal_title,
-                            "uploader": "Фото-галерея / Зображення (gallery-dl)",
-                            "duration": 0.0,
-                            "webpage_url": url,
-                            "_is_gallery": True,
-                        }
-                        self._finish_inspect_success(req_id, url, info_fb, None, None, None, {}, False)
+                        info_fb, gal_err = self._build_gallery_preview_info(
+                            url, cookies_browser=cookies_browser, cookies_file=cookies_file
+                        )
+                        if req_id != self._inspect_req_id:
+                            return
+                        if info_fb is None:
+                            self._finish_inspect_error(req_id, gal_err or humanize_ytdlp_error(err_text, url=url))
+                            return
+                        _, pil_fb = self._fetch_thumbnail_image_bytes(
+                            info_fb,
+                            url,
+                            prefer_largest=False,
+                            max_size=(224, 128),
+                            timeout=7.0,
+                            cancel_check=lambda: req_id != self._inspect_req_id,
+                        )
+                        if req_id == self._inspect_req_id:
+                            self._finish_inspect_success(req_id, url, info_fb, pil_fb, None, None, {}, False)
                         return
                     self._finish_inspect_error(req_id, humanize_ytdlp_error(err_text, url=url))
                     return
@@ -1303,27 +1403,14 @@ class YoinkEngine:
                     return
 
             v_url, a_url, hdrs, is_comb = extract_preview_streams_and_headers(info)
-            pil_thumb = None
-            Image, _ = _get_pil()
-            thumb_url = info.get("thumbnail")
-            if (
-                req_id == self._inspect_req_id
-                and isinstance(thumb_url, str)
-                and thumb_url.startswith("http")
-                and Image is not None
-            ):
-                try:
-                    req = urllib.request.Request(
-                        thumb_url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"}
-                    )
-                    with urllib.request.urlopen(req, timeout=7) as resp:
-                        raw_b = resp.read()
-                    if req_id == self._inspect_req_id:
-                        im = Image.open(io.BytesIO(raw_b)).convert("RGB")
-                        im.thumbnail((224, 128), Image.Resampling.LANCZOS)
-                        pil_thumb = im
-                except Exception:
-                    pil_thumb = None
+            _, pil_thumb = self._fetch_thumbnail_image_bytes(
+                info,
+                url,
+                prefer_largest=False,
+                max_size=(224, 128),
+                timeout=7.0,
+                cancel_check=lambda: req_id != self._inspect_req_id,
+            )
 
             if req_id == self._inspect_req_id:
                 self._finish_inspect_success(req_id, url, info, pil_thumb, v_url, a_url, hdrs, is_comb)
@@ -1391,9 +1478,15 @@ class YoinkEngine:
         mode = MODE_AUDIO if local_audio_only else str(self.config.get("mode") or MODE_VIDEO)
         if is_gallery:
             dur_str = "Фото-пост / Галерея"
-            size_str = "Зображення"
+            size_str = format_gallery_count_label(info)
         else:
-            dur_str = format_duration(duration_sec) if duration_sec > 0 else "Прямий ефір / ∞"
+            is_live = bool(info.get("is_live")) or str(info.get("live_status") or "").lower() == "is_live"
+            if duration_sec > 0:
+                dur_str = format_duration(duration_sec)
+            elif is_live:
+                dur_str = "Прямий ефір / ∞"
+            else:
+                dur_str = "Тривалість невідома"
             size_str = estimate_media_size_str(
                 info,
                 mode=mode,
@@ -1448,7 +1541,7 @@ class YoinkEngine:
         if not isinstance(info, dict):
             return {"size_str": "", "clip_size_str": ""}
         if info.get("_is_gallery"):
-            return {"size_str": "Зображення", "clip_size_str": ""}
+            return {"size_str": format_gallery_count_label(info), "clip_size_str": ""}
 
         size_str = estimate_media_size_str(
             info,
@@ -1731,25 +1824,9 @@ class YoinkEngine:
             self._set_status("Спочатку перевірте посилання («🔍 Перевірити»).", "warning")
             return {"ok": False}
 
-        thumb_url = info.get("thumbnail")
-        thumbs_list = info.get("thumbnails")
-        if isinstance(thumbs_list, list) and thumbs_list:
-            best_t = None
-            best_score = -1
-            for t in thumbs_list:
-                if not isinstance(t, dict):
-                    continue
-                u = t.get("url")
-                if not isinstance(u, str) or not u.startswith("http"):
-                    continue
-                score = int(t.get("width") or 0) * int(t.get("height") or 0) + int(t.get("preference") or 0) * 1000
-                if score >= best_score:
-                    best_score = score
-                    best_t = u
-            if best_t:
-                thumb_url = best_t
-
-        if not isinstance(thumb_url, str) or not thumb_url.startswith("http"):
+        webpage_url = str(info.get("webpage_url") or self._last_inspected_url or "")
+        candidates = build_thumbnail_fetch_candidates(info, webpage_url=webpage_url, prefer_largest=True)
+        if not candidates:
             self._set_status("Обкладинка для цього посилання недоступна.", "warning")
             return {"ok": False}
 
@@ -1765,14 +1842,19 @@ class YoinkEngine:
 
         def _worker() -> None:
             try:
-                req = urllib.request.Request(thumb_url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    raw_bytes = resp.read()
-                Image, _ = _get_pil()
-                if Image is not None:
-                    Image.open(io.BytesIO(raw_bytes)).convert("RGB").save(str(target_path), format="JPEG", quality=95)
-                else:
+                raw_bytes, pil_im = self._fetch_thumbnail_image_bytes(
+                    info,
+                    webpage_url,
+                    prefer_largest=True,
+                    max_size=None,
+                    timeout=12.0,
+                )
+                if pil_im is not None:
+                    pil_im.save(str(target_path), format="JPEG", quality=95)
+                elif raw_bytes:
                     target_path.write_bytes(raw_bytes)
+                else:
+                    raise RuntimeError("Сервер відхилив запит на завантаження обкладинки.")
                 self._enable_post_download(str(target_path))
                 self._set_status(f"Обкладинку збережено: {target_path.name}", "success")
                 self._log(f"🖼 Обкладинку збережено: {target_path}")
@@ -1907,6 +1989,15 @@ class YoinkEngine:
         if not clean_url:
             self._set_status("Вставте посилання або локальний файл.", "warning")
             return {"ok": False}
+
+        is_inspected_gallery = (
+            isinstance(self.last_preview_info, dict)
+            and self._last_inspected_url == clean_url
+            and bool(self.last_preview_info.get("_is_gallery"))
+        )
+        if is_inspected_gallery or is_direct_gallery_url(clean_url):
+            self._set_status("Попередній перегляд фрагмента недоступний для фото-постів.", "warning")
+            return {"ok": False, "error": "gallery preview unsupported"}
 
         s_sec = parse_timecode_to_seconds(start_tc)
         e_sec = parse_timecode_to_seconds(end_tc)
@@ -2158,6 +2249,12 @@ class YoinkEngine:
             out_dir = str(get_media_cache_dir(create=True))
         else:
             out_dir = str(payload.get("output_dir") or self.config.get("output_dir") or get_default_downloads_dir()).strip()
+        is_gallery_target = is_direct_gallery_url(url) or (
+            isinstance(self.last_preview_info, dict)
+            and self._last_inspected_url == url
+            and bool(self.last_preview_info.get("_is_gallery"))
+        )
+        clip_enabled = False if is_gallery_target else bool(payload.get("clip_enabled", False))
         return QueueItem(
             item_id=self._queue_id_counter,
             url=url,
@@ -2169,7 +2266,7 @@ class YoinkEngine:
             output_dir=out_dir,
             allow_overwrite=bool(payload.get("overwrite", self.config.get("overwrite", False))),
             allow_playlist=bool(payload.get("playlist", self.config.get("playlist", False))),
-            clip_enabled=bool(payload.get("clip_enabled", False)),
+            clip_enabled=clip_enabled,
             clip_start=str(payload.get("clip_start") or "").strip(),
             clip_end=str(payload.get("clip_end") or "").strip(),
             clip_output_mode=str(payload.get("clip_output_mode") or self.config.get("clip_output_mode") or CLIP_OUT_MP4),
@@ -3037,6 +3134,16 @@ class YoinkEngine:
                 clean_names=task.clean_filenames, allow_overwrite=task.allow_overwrite,
             )
             if not moved:
+                raw_err = "\n".join(err_tail)
+                if is_chrome_cookie_lock_error(raw_err):
+                    return False, CHROME_COOKIE_LOCK_HINT, False
+                low_err = raw_err.lower()
+                if (
+                    "blocked by network security" in low_err
+                    or "authentication" in low_err
+                    or "login required" in low_err
+                ):
+                    return False, humanize_ytdlp_error(raw_err, url=task.url), False
                 return False, f"Не вдалося завантажити зображення ({format_log_tail(err_tail, 2) or f'код {rc}'}).", False
 
             primary = str(moved[0])
@@ -3850,8 +3957,14 @@ class YoinkEngine:
                 app_dir = get_app_dir()
                 payload_root = extract_and_prepare_update_stage(zip_path, stage_dir, app_dir)
                 bat_script = build_apply_update_bat_script(
-                    old_pid=os.getpid(), stage_dir=stage_dir, payload_root=payload_root,
-                    target_app_dir=app_dir, zip_path=zip_path, relaunch=True, kill_host=True,
+                    old_pid=os.getpid(),
+                    stage_dir=stage_dir,
+                    payload_root=payload_root,
+                    target_app_dir=app_dir,
+                    zip_path=zip_path,
+                    relaunch=True,
+                    kill_host=True,
+                    webview_storage_dir=get_webview_storage_dir(),
                 )
                 bat_path.write_bytes(bat_script.encode("utf-8"))
                 self._emit("update_progress", {"fraction": 1.0, "text": "Оновлення готове! Перезапуск YoinkDL...", "done": True, "error": "", "cancelled": False})

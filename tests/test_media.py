@@ -102,6 +102,19 @@ class TestMediaLogic(unittest.TestCase):
         )
         self.assertIn("Cookies", cookie_badge)
 
+        reddit_msg = media.humanize_ytdlp_error(
+            "ERROR: [Reddit] 6rrwyj: Account authentication is required. Use --cookies-from-browser",
+            url="https://www.reddit.com/r/videos/comments/6rrwyj/test/",
+        )
+        self.assertIn("Cookies", reddit_msg)
+        self.assertNotIn("Account authentication is required", reddit_msg)
+
+        net_sec_msg = media.humanize_ytdlp_error(
+            "[reddit][error] You've been blocked by network security",
+            url="https://www.reddit.com/gallery/hrrh23",
+        )
+        self.assertIn("Cookies", net_sec_msg)
+
     def test_gpu_exact_section_clip_args_and_fallback_detection(self) -> None:
         self.assertEqual(
             media.build_section_gpu_downloader_args("h264_nvenc"),

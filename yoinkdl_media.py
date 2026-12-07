@@ -489,8 +489,17 @@ def humanize_ytdlp_error(err_text: str, url: str = "") -> str:
         return "Медіа недоступне у вашому регіоні (гео-обмеження)."
     if "sign in to confirm" in low or "not a bot" in low or "http error 429" in low or "too many requests" in low:
         return "Сайт запросив перевірку від ботів (HTTP 429). Увімкніть Cookies браузера або cookies.txt у «Додатково ▾»."
-    if "sign in" in low or "age-restricted" in low or "confirm your age" in low or "login required" in low:
+    if (
+        "sign in" in low
+        or "age-restricted" in low
+        or "confirm your age" in low
+        or "login required" in low
+        or "account authentication is required" in low
+        or "authentication is required" in low
+    ):
         return "Медіа вимагає входу в акаунт або підтвердження віку (оберіть Cookies у «Додатково ▾»)."
+    if "blocked by network security" in low:
+        return "Сайт заблокував запит без авторизації — оберіть Cookies браузера або файл cookies.txt у «Додатково ▾»."
     if "video unavailable" in low or "unavailable" in low or "has been removed" in low or "http error 404" in low:
         return "Відео недоступне або було видалене автором."
     if "http error 403" in low or "403 forbidden" in low:

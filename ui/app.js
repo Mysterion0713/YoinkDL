@@ -637,7 +637,7 @@
       save_to_cache: Boolean(state.config.save_to_cache),
       overwrite: $("overwriteCheck").checked,
       playlist: $("playlistCheck").checked,
-      clip_enabled: $("clipCheck").checked,
+      clip_enabled: state.isGallery ? false : $("clipCheck").checked,
       clip_start: $("clipStartInput").value.trim(),
       clip_end: $("clipEndInput").value.trim(),
       clip_output_mode: state.clipOutputMode,
@@ -1057,7 +1057,7 @@
         } else {
           $("previewThumb").classList.add("hidden");
           $("previewThumbFallback").classList.remove("hidden");
-          $("previewThumbFallback").textContent = state.localAudioOnly || payload.is_suno ? "🎵" : "🎬";
+          $("previewThumbFallback").textContent = state.isGallery ? "🖼" : (state.localAudioOnly || payload.is_suno ? "🎵" : "🎬");
         }
 
         $("saveCoverBtn").classList.toggle("hidden", !payload.has_cover);
@@ -1066,10 +1066,20 @@
           setModeUI(state.options.mode_audio, false);
         }
 
-        const startSec = payload.timestamp_sec && payload.timestamp_sec > 0 && payload.timestamp_sec < state.previewDuration
-          ? payload.timestamp_sec
-          : 0;
-        timeline.setDuration(state.previewDuration, startSec, state.previewDuration > 0 ? state.previewDuration : 10);
+        $("clipCheckWrap").classList.toggle("hidden", state.isGallery);
+        $("clipCheck").disabled = state.isGallery;
+        $("previewClipBtn").disabled = state.isGallery;
+        if (state.isGallery) {
+          $("clipCheck").checked = false;
+          $("clipSection").classList.add("hidden");
+          $("clipSizeBadge").classList.add("hidden");
+          timeline.setDuration(0, 0, 0);
+        } else {
+          const startSec = payload.timestamp_sec && payload.timestamp_sec > 0 && payload.timestamp_sec < state.previewDuration
+            ? payload.timestamp_sec
+            : 0;
+          timeline.setDuration(state.previewDuration, startSec, state.previewDuration > 0 ? state.previewDuration : 10);
+        }
         timeline.setTiles([]);
 
         $("activeFrameImg").classList.add("hidden");
@@ -1202,6 +1212,9 @@
         $("previewCard").classList.add("hidden");
         $("previewContent").classList.add("hidden");
         $("previewError").classList.add("hidden");
+        $("clipCheckWrap").classList.remove("hidden");
+        $("clipCheck").disabled = false;
+        $("previewClipBtn").disabled = false;
         $("clipCheck").checked = false;
         $("clipSection").classList.add("hidden");
         $("progressBar").classList.remove("indeterminate");
@@ -1497,6 +1510,11 @@
     });
 
     $("clipCheck").addEventListener("change", () => {
+      if (state.isGallery) {
+        $("clipCheck").checked = false;
+        $("clipSection").classList.add("hidden");
+        return;
+      }
       const on = $("clipCheck").checked;
       $("clipSection").classList.toggle("hidden", !on);
       if (on && state.previewDuration > 0) {

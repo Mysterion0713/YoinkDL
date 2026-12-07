@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import hashlib
 import json
 import os
 import queue
@@ -304,6 +305,7 @@ from yoinkdl_core import (
     get_app_dir,
     get_clipboard_text,
     get_media_cache_dir,
+    get_webview_storage_dir,
     normalize_local_media_path,
     open_external_url,
     parse_cli_args,
@@ -642,6 +644,103 @@ class YoinkBridgeApi:
     def toggle_gpu(self, enabled: bool) -> dict[str, Any]:
         self._engine.toggle_gpu(bool(enabled))
         return {"ok": True}
+
+
+_WEBVIEW_CACHE_SUBDIRS: tuple[str, ...] = ("Cache", "Code Cache", "Service Worker")
+
+
+def compute_ui_fingerprint(ui_dir: Path, app_version: str = APP_VERSION) -> str:
+    """Compute a deterministic SHA-256 fingerprint of APP_VERSION and all files under ui_dir."""
+    h = hashlib.sha256()
+    h.update(f"ver:{app_version}\n".encode("utf-8"))
+    if ui_dir.is_dir():
+        files = sorted(p for p in ui_dir.rglob("*") if p.is_file())
+        for fp in files:
+            rel = fp.relative_to(ui_dir).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\x00")
+            try:
+                h.update(fp.read_bytes())
+            except OSError:
+                pass
+            h.update(b"\x00")
+    return h.hexdigest()
+
+
+def clear_webview_http_cache(storage_dir: Path) -> bool:
+    """Remove WebView2 HTTP/JS cache folders inside storage_dir while preserving settings."""
+    eb_root = storage_dir / "EBWebView"
+    if not eb_root.is_dir():
+        return False
+    profiles: list[Path] = []
+    default_prof = eb_root / "Default"
+    if default_prof.is_dir():
+        profiles.append(default_prof)
+    try:
+        for child in eb_root.iterdir():
+            if child.is_dir() and child.name.startswith("Profile "):
+                profiles.append(child)
+    except OSError:
+        pass
+
+    cleared_any = False
+    for prof in profiles:
+        for sub_name in _WEBVIEW_CACHE_SUBDIRS:
+            target = prof / sub_name
+            if target.exists():
+                cleared_any = True
+                shutil.rmtree(target, ignore_errors=True)
+    return cleared_any
+
+
+def ensure_fresh_webview_cache(
+    storage_dir: Path, ui_dir: Path, app_version: str = APP_VERSION
+) -> bool:
+    """
+    Invalidate WebView2 HTTP/Code cache whenever APP_VERSION or ui/ assets change
+    (e.g. after built-in GitHub updates or local rebuilds).
+    """
+    marker = storage_dir / ".ui_fingerprint"
+    current_fp = compute_ui_fingerprint(ui_dir, app_version)
+    saved_fp = ""
+    try:
+        if marker.is_file():
+            saved_fp = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        saved_fp = ""
+
+    if saved_fp == current_fp:
+        return False
+
+    clear_webview_http_cache(storage_dir)
+    try:
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        marker.write_text(current_fp, encoding="utf-8")
+    except OSError:
+        pass
+    return True
+
+
+def _install_bottle_no_cache() -> None:
+    """Ensure PyWebView's Bottle static responses actually emit Cache-Control: no-store headers."""
+    try:
+        import bottle
+    except Exception:
+        return
+    orig_static = getattr(bottle, "static_file", None)
+    if orig_static is None or getattr(orig_static, "_yoink_nocache", False):
+        return
+
+    def _no_cache_static_file(*args: Any, **kwargs: Any) -> Any:
+        hdrs = dict(kwargs.get("headers") or {})
+        hdrs.setdefault("Cache-Control", "no-cache, no-store, must-revalidate")
+        hdrs.setdefault("Pragma", "no-cache")
+        hdrs.setdefault("Expires", "0")
+        kwargs["headers"] = hdrs
+        return orig_static(*args, **kwargs)
+
+    _no_cache_static_file._yoink_nocache = True  # type: ignore[attr-defined]
+    bottle.static_file = _no_cache_static_file
 
 
 class YoinkWebViewShell:
@@ -1128,8 +1227,7 @@ class YoinkWebViewShell:
         self._start_tray_and_ipc()
 
         ico_path = resource_path("icon.ico")
-        local_appdata = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or str(get_app_dir())
-        storage_dir = Path(local_appdata) / "YoinkDL" / "WebView2"
+        storage_dir = get_webview_storage_dir()
         if sys.platform == "win32" and not str(storage_dir).isascii():
             try:
                 storage_dir.mkdir(parents=True, exist_ok=True)
@@ -1153,9 +1251,16 @@ class YoinkWebViewShell:
             start_kwargs["icon"] = str(ico_path)
         try:
             storage_dir.mkdir(parents=True, exist_ok=True)
+            if ensure_fresh_webview_cache(storage_dir, ui_index.parent, APP_VERSION):
+                self.engine._debug_log(
+                    "WEBVIEW_CACHE",
+                    f"Очищено застарілий HTTP-кеш WebView2 для v{APP_VERSION} ({storage_dir})",
+                )
             start_kwargs["storage_path"] = str(storage_dir)
         except OSError:
             pass
+
+        _install_bottle_no_cache()
 
         try:
             webview.start(**start_kwargs)

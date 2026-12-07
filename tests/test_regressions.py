@@ -289,6 +289,30 @@ class TestSmallFixes(TempDirCase):
             )
             self.assertEqual(sorted(probe.stdout.split()), expected)
 
+    def test_gallery_preview_estimate_and_clip_guards(self) -> None:
+        engine = _engine(self.tmp)
+        gal_url = "https://www.tiktok.com/@smith_350/photo/7709991312518417695"
+        engine._last_inspected_url = gal_url
+        engine.last_preview_info = {
+            "_is_gallery": True,
+            "_gallery_count": 14,
+            "_gallery_truncated": False,
+        }
+        est = engine.estimate_size_for_ui("video", "best", False, "mp3_320", clip_enabled=True, clip_start="00:00:00", clip_end="00:00:10")
+        self.assertEqual(est, {"size_str": "14 фото", "clip_size_str": ""})
+
+        engine.last_preview_info["_gallery_truncated"] = True
+        est_trunc = engine.estimate_size_for_ui("video", "best", False, "mp3_320")
+        self.assertEqual(est_trunc["size_str"], "50+ фото")
+
+        with mock.patch.object(core, "find_ffplay", return_value="ffplay.exe"):
+            res = engine.toggle_preview(gal_url, "00:00:00", "00:00:10", False, False)
+        self.assertFalse(res.get("ok"))
+        self.assertEqual(res.get("error"), "gallery preview unsupported")
+
+        task = engine.make_task_from_payload({"url": gal_url, "clip_enabled": True, "clip_start": "00:00:00", "clip_end": "00:00:10"})
+        self.assertFalse(task.clip_enabled)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -133,6 +133,77 @@ class TestSharedHelpers(unittest.TestCase):
         )
         self.assertNotIn("--range", cmd_full)
 
+    def test_gallery_dl_dump_json_and_thumbnail_candidates(self) -> None:
+        raw_json = """
+        [
+          [2, {"content": "Beautiful sunset\\nMore text", "author": {"nick": "Nature Pics", "name": "nature"}}],
+          [3, "https://pbs.twimg.com/media/ABC123?format=jpg&name=orig", {"width": 1200, "height": 800, "extension": "jpg"}]
+        ]
+        """
+        parsed = shared.parse_gallery_dl_dump_json(raw_json, "https://x.com/nature/status/123456")
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["title"], "Beautiful sunset")
+        self.assertEqual(parsed["uploader"], "Nature Pics")
+        self.assertEqual(parsed["thumbnail"], "https://pbs.twimg.com/media/ABC123?format=jpg&name=orig")
+        self.assertEqual(parsed["_gallery_count"], 1)
+        self.assertTrue(parsed["_is_gallery"])
+
+        cands_small = shared.build_thumbnail_fetch_candidates(
+            {
+                "thumbnail": "https://cdn.example.com/small.jpg",
+                "thumbnails": [
+                    {"url": "https://cdn.example.com/small.jpg", "width": 320, "height": 180},
+                    {"url": "https://cdn.example.com/large.jpg", "width": 1280, "height": 720},
+                ],
+            },
+            webpage_url="https://x.com/nature/status/123456",
+            prefer_largest=False,
+        )
+        self.assertEqual(cands_small[0][0], "https://cdn.example.com/small.jpg")
+        self.assertEqual(cands_small[1][0], "https://cdn.example.com/large.jpg")
+        self.assertEqual(cands_small[0][1].get("Referer"), "https://x.com/")
+        self.assertIn("Mozilla/5.0", cands_small[0][1].get("User-Agent", ""))
+
+        cands_big = shared.build_thumbnail_fetch_candidates(
+            {
+                "thumbnail": "https://cdn.example.com/small.jpg",
+                "thumbnails": [
+                    {"url": "https://cdn.example.com/small.jpg", "width": 320, "height": 180},
+                    {"url": "https://cdn.example.com/large.jpg", "width": 1280, "height": 720},
+                ],
+            },
+            webpage_url="https://x.com/nature/status/123456",
+            prefer_largest=True,
+        )
+        self.assertEqual(cands_big[0][0], "https://cdn.example.com/large.jpg")
+
+        err_parsed = shared.parse_gallery_dl_dump_json(
+            '[[-1, {"error": "AbortExtraction", "message": "You\'ve been blocked by network security."}]]',
+            "https://www.reddit.com/gallery/hrrh23",
+        )
+        self.assertIsNotNone(err_parsed)
+        assert err_parsed is not None
+        self.assertIn("blocked by network security", err_parsed.get("_gallery_error", ""))
+
+        tiktok_json = """
+        [
+          [3, "https://cdn.example.com/1.jpeg", {"desc": "Photo slideshow caption", "author": {"nickname": "Zinc", "uniqueId": "smith_350"}, "imagePost": {"images": [{}, {}, {}, {}, {}]}, "extension": "jpeg"}],
+          [3, "https://cdn.example.com/2.jpeg", {"extension": "jpeg"}],
+          [3, "https://cdn.example.com/audio.mp3", {"extension": "mp3"}]
+        ]
+        """
+        tk = shared.parse_gallery_dl_dump_json(tiktok_json, "https://www.tiktok.com/@smith_350/photo/7709991312518417695")
+        self.assertIsNotNone(tk)
+        assert tk is not None
+        self.assertEqual(tk["title"], "Photo slideshow caption")
+        self.assertEqual(tk["uploader"], "Zinc")
+        self.assertEqual(tk["_gallery_count"], 5)
+        self.assertFalse(tk["_gallery_truncated"])
+        self.assertEqual(shared.format_gallery_count_label(tk), "5 фото")
+        self.assertEqual(shared.format_gallery_count_label({"_is_gallery": True, "_gallery_count": 51, "_gallery_truncated": True}), "50+ фото")
+        self.assertEqual(shared.format_gallery_count_label({"_is_gallery": True, "_gallery_count": 0}), "Зображення")
+
 
 if __name__ == "__main__":
     unittest.main()
