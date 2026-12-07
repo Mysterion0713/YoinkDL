@@ -1069,6 +1069,236 @@ def build_gallery_dl_command(
     return cmd
 
 
+_IMAGE_URL_EXTS: tuple[str, ...] = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+
+
+def _looks_like_image_entry(media_url: str, item_meta: dict[str, Any]) -> bool:
+    ext = str(item_meta.get("extension") or "").strip().lower().lstrip(".")
+    if ext in ("jpg", "jpeg", "png", "webp", "gif", "bmp"):
+        return True
+    if ext in ("mp4", "webm", "mkv", "mov", "m4v", "m4a", "mp3"):
+        return False
+    low_u = media_url.lower().split("?", 1)[0]
+    if low_u.endswith(_IMAGE_URL_EXTS):
+        return True
+    return "pbs.twimg.com/media/" in media_url.lower() or "format=jpg" in media_url.lower() or "format=png" in media_url.lower()
+
+
+def parse_gallery_dl_dump_json(raw_json: str, url: str) -> dict[str, Any] | None:
+    """Розбирає JSON-вивід `gallery-dl --dump-json` у сумісний з прев'ю словник метаданих."""
+    raw = (raw_json or "").strip()
+    if not raw:
+        return None
+    try:
+        entries = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(entries, list) or not entries:
+        return None
+
+    post_meta: dict[str, Any] = {}
+    thumbs: list[dict[str, Any]] = []
+    media_count = 0
+    image_count = 0
+    abort_msg = ""
+
+    for item in entries:
+        if not isinstance(item, list) or len(item) < 2:
+            continue
+        tag = item[0]
+        if tag == -1 and isinstance(item[1], dict):
+            msg = str(item[1].get("message") or item[1].get("error") or "").strip()
+            if msg and not abort_msg:
+                abort_msg = msg
+        elif tag == 2 and isinstance(item[1], dict) and not post_meta:
+            post_meta = item[1]
+        elif tag == 3 and isinstance(item[1], str):
+            media_url = item[1].strip()
+            item_meta = item[2] if len(item) >= 3 and isinstance(item[2], dict) else {}
+            if not post_meta and item_meta:
+                post_meta = item_meta
+            media_count += 1
+            if media_url.startswith(("http://", "https://")) and _looks_like_image_entry(media_url, item_meta):
+                image_count += 1
+                thumbs.append(
+                    {
+                        "url": media_url,
+                        "width": int(item_meta.get("width") or 0),
+                        "height": int(item_meta.get("height") or 0),
+                    }
+                )
+
+    if not post_meta and not thumbs and media_count == 0:
+        if abort_msg:
+            return {"_gallery_error": abort_msg}
+        return None
+
+    raw_title = str(post_meta.get("title") or "").strip()
+    img_post = post_meta.get("imagePost") if isinstance(post_meta.get("imagePost"), dict) else {}
+    if not raw_title and img_post:
+        raw_title = str(img_post.get("title") or "").strip()
+    if not raw_title:
+        content = str(
+            post_meta.get("content")
+            or post_meta.get("description")
+            or post_meta.get("desc")
+            or ""
+        ).strip()
+        if content:
+            first_line = next((ln.strip() for ln in content.splitlines() if ln.strip()), "")
+            raw_title = first_line[:110]
+    title = raw_title or derive_gallery_folder_name(url)
+
+    author_obj = post_meta.get("author") if isinstance(post_meta.get("author"), dict) else {}
+    user_obj = post_meta.get("user") if isinstance(post_meta.get("user"), dict) else {}
+    uploader = str(
+        author_obj.get("nickname")
+        or author_obj.get("nick")
+        or author_obj.get("name")
+        or author_obj.get("uniqueId")
+        or user_obj.get("nickname")
+        or user_obj.get("nick")
+        or user_obj.get("name")
+        or user_obj.get("uniqueId")
+        or post_meta.get("uploader")
+        or post_meta.get("username")
+        or "Фото-галерея / Зображення (gallery-dl)"
+    ).strip()
+
+    declared_count = 0
+    raw_post_count = post_meta.get("count")
+    if isinstance(raw_post_count, int) and raw_post_count > 0:
+        declared_count = raw_post_count
+    if isinstance(img_post.get("images"), list):
+        declared_count = max(declared_count, len(img_post["images"]))
+
+    effective_count = max(image_count, declared_count) if (image_count > 0 or declared_count > 0) else media_count
+    gallery_truncated = bool(media_count >= 51 and declared_count <= 50)
+
+    return {
+        "id": str(post_meta.get("tweet_id") or post_meta.get("id") or derive_gallery_folder_name(url)),
+        "title": title,
+        "uploader": uploader,
+        "duration": 0.0,
+        "webpage_url": url,
+        "thumbnail": thumbs[0]["url"] if thumbs else None,
+        "thumbnails": thumbs,
+        "_is_gallery": True,
+        "_gallery_count": effective_count,
+        "_gallery_truncated": gallery_truncated,
+    }
+
+
+def format_gallery_count_label(info: dict[str, Any] | None) -> str:
+    """Повертає текстовий підпис кількості зображень у галереї для прев'ю UI."""
+    if not isinstance(info, dict):
+        return "Зображення"
+    if info.get("_gallery_truncated"):
+        return "50+ фото"
+    gal_cnt = int(info.get("_gallery_count") or 0)
+    return f"{gal_cnt} фото" if gal_cnt > 0 else "Зображення"
+
+
+def inspect_gallery_dl_metadata(
+    gdl_exe: Path,
+    url: str,
+    cookies_browser: str = COOKIES_NONE,
+    cookies_file: str = "",
+    timeout_sec: float = 12.0,
+) -> tuple[dict[str, Any] | None, str]:
+    """Отримує метадані й перші зображення фото-поста/галереї через `gallery-dl.exe --dump-json`."""
+    cmd = [
+        str(gdl_exe),
+        "--no-colors",
+        "--range",
+        "1-51",
+        "--dump-json",
+    ]
+    cmd.extend(build_cookies_args(cookies_browser, cookies_file))
+    cmd.append(url)
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            env=make_utf8_env(),
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "Таймаут отримання метаданих gallery-dl."
+    except Exception as exc:
+        return None, str(exc)
+
+    err_txt = (res.stderr or "").strip()
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        return None, err_txt or f"gallery-dl завершився з кодом {res.returncode}"
+    parsed = parse_gallery_dl_dump_json(res.stdout, url)
+    if parsed is None:
+        return None, err_txt or "Не вдалося розібрати JSON gallery-dl."
+    if parsed.get("_gallery_error"):
+        return None, str(parsed["_gallery_error"])
+    return parsed, err_txt
+
+
+def build_thumbnail_fetch_candidates(
+    info: dict[str, Any],
+    webpage_url: str = "",
+    *,
+    prefer_largest: bool = False,
+) -> list[tuple[str, dict[str, str]]]:
+    """Формує впорядкований список (url, headers) для завантаження прев'ю або обкладинки з fallback."""
+    base_headers: dict[str, str] = {"User-Agent": SUNO_BROWSER_UA}
+    page_ref = str(webpage_url or info.get("webpage_url") or "").strip()
+    if page_ref.startswith(("http://", "https://")):
+        parsed_ref = urllib.parse.urlparse(page_ref)
+        if parsed_ref.netloc:
+            base_headers["Referer"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}/"
+
+    info_hdrs = info.get("http_headers") if isinstance(info.get("http_headers"), dict) else {}
+
+    def _merge_hdrs(extra: Any) -> dict[str, str]:
+        merged = dict(base_headers)
+        for src in (info_hdrs, extra if isinstance(extra, dict) else {}):
+            for k, v in src.items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip():
+                    merged[k] = v
+        return merged
+
+    ranked_list: list[tuple[int, str, dict[str, str]]] = []
+    thumbs_list = info.get("thumbnails")
+    if isinstance(thumbs_list, list):
+        for idx, t in enumerate(thumbs_list):
+            if not isinstance(t, dict):
+                continue
+            u = t.get("url")
+            if not isinstance(u, str) or not u.startswith(("http://", "https://")):
+                continue
+            score = int(t.get("width") or 0) * int(t.get("height") or 0) + int(t.get("preference") or 0) * 1000
+            ranked_list.append((score, u, _merge_hdrs(t.get("http_headers"))))
+    ranked_list.sort(key=lambda item: item[0], reverse=True)
+
+    ordered: list[tuple[str, dict[str, str]]] = []
+    seen_urls: set[str] = set()
+
+    def _add_cand(u: Any, hdrs: dict[str, str]) -> None:
+        if isinstance(u, str) and u.startswith(("http://", "https://")) and u not in seen_urls:
+            seen_urls.add(u)
+            ordered.append((u, hdrs))
+
+    primary_thumb = info.get("thumbnail")
+    if not prefer_largest:
+        _add_cand(primary_thumb, _merge_hdrs(None))
+    for _score, u, hdrs in ranked_list:
+        _add_cand(u, hdrs)
+    if prefer_largest:
+        _add_cand(primary_thumb, _merge_hdrs(None))
+    return ordered
+
+
 def organize_downloaded_gallery_files(
     stage_dir: Path,
     output_dir: Path,
