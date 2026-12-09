@@ -95,6 +95,10 @@ def build_portable_zip(dist_dir: Path = DIST_DIR, out_zip: Path = PORTABLE_ZIP) 
         if bad is not None:
             raise RuntimeError(f"Corrupt entry in {out_zip.name}: {bad}")
         names = set(zf.namelist())
+        if "YoinkDL/YoinkDL.exe" not in names:
+            raise RuntimeError(f"Missing YoinkDL.exe in {out_zip.name}")
+        if "YoinkDL/yoinkdl_host.exe" not in names:
+            raise RuntimeError(f"Missing yoinkdl_host.exe in {out_zip.name}")
         if "YoinkDL/_internal/ui/index.html" not in names and "YoinkDL/ui/index.html" not in names:
             raise RuntimeError(f"Missing WebView UI assets (ui/index.html) in {out_zip.name}")
 
@@ -131,6 +135,10 @@ def build_update_zip(dist_dir: Path = DIST_DIR, out_zip: Path = UPDATE_ZIP) -> t
         if bad is not None:
             raise RuntimeError(f"Corrupt entry in {out_zip.name}: {bad}")
         names = set(zf.namelist())
+        if "YoinkDL/YoinkDL.exe" not in names:
+            raise RuntimeError(f"Missing YoinkDL.exe in {out_zip.name}")
+        if "YoinkDL/yoinkdl_host.exe" not in names:
+            raise RuntimeError(f"Missing yoinkdl_host.exe in {out_zip.name}")
         if "YoinkDL/_internal/ui/index.html" not in names and "YoinkDL/ui/index.html" not in names:
             raise RuntimeError(f"Missing WebView UI assets (ui/index.html) in {out_zip.name}")
 
@@ -158,6 +166,9 @@ def main() -> int:
     sys.stdout.reconfigure(line_buffering=True)
     if not (DIST_DIR / "YoinkDL.exe").is_file():
         print(f"ERROR: {DIST_DIR / 'YoinkDL.exe'} not found. Build YoinkDL.spec first.", file=sys.stderr)
+        return 1
+    if not (DIST_DIR / "yoinkdl_host.exe").is_file():
+        print(f"ERROR: {DIST_DIR / 'yoinkdl_host.exe'} not found. Build YoinkDL.spec first.", file=sys.stderr)
         return 1
 
     sync_dist_static_assets()

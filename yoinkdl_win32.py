@@ -169,20 +169,30 @@ def get_native_host_manifest_path() -> Path:
 
 
 def resolve_native_host_executable() -> Path:
-    """Повертає абсолютний шлях до yoinkdl_host.exe (або створює .cmd-обгортку при запуску з сирців)."""
+    """Повертає абсолютний шлях до yoinkdl_host.exe (або створює .cmd-обгортку лише при запуску з сирців)."""
     app_dir = get_app_dir()
     direct_exe = app_dir / "yoinkdl_host.exe"
     if direct_exe.is_file():
         return direct_exe.resolve()
+
+    if getattr(sys, "frozen", False):
+        raise FileNotFoundError(
+            "Не знайдено yoinkdl_host.exe (можливо, видалений антивірусом / Windows Defender). "
+            "Відновіть файл із карантину або перевстановіть YoinkDL."
+        )
 
     dist_exe = app_dir / "dist" / "YoinkDL" / "yoinkdl_host.exe"
     if dist_exe.is_file():
         return dist_exe.resolve()
 
     host_py = app_dir / "yoinkdl_host.py"
+    if not host_py.is_file():
+        raise FileNotFoundError(
+            f"Не знайдено ні yoinkdl_host.exe, ні вихідний скрипт {host_py.name}."
+        )
     dev_cmd = app_dir / "yoinkdl_host_dev.cmd"
     py_exe = Path(sys.executable).resolve()
-    cmd_body = f'@echo off\r\n"{py_exe}" "{host_py.resolve()}" %*\r\n'
+    cmd_body = f'@echo off\r\nchcp 65001 >nul 2>&1\r\n"{py_exe}" "{host_py.resolve()}" %*\r\n'
     try:
         if not dev_cmd.is_file() or dev_cmd.read_text(encoding="utf-8") != cmd_body:
             dev_cmd.write_text(cmd_body, encoding="utf-8")
@@ -225,6 +235,12 @@ def register_native_host_hkcu(extra_ext_id: str = "") -> tuple[bool, str, Path]:
         for subkey in NATIVE_HOST_REGISTRY_KEYS:
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, subkey) as reg_k:
                 winreg.SetValueEx(reg_k, "", 0, winreg.REG_SZ, str(manifest_path))
+        if host_bin.suffix.lower() == ".exe":
+            stale_dev_cmd = get_app_dir() / "yoinkdl_host_dev.cmd"
+            try:
+                stale_dev_cmd.unlink(missing_ok=True)
+            except OSError:
+                pass
         return (
             True,
             f"Native Host підключено ({host_bin.name})",
@@ -250,6 +266,13 @@ def get_native_host_registration_status() -> tuple[bool, str]:
         bin_p = Path(str(raw.get("path") or ""))
         if not bin_p.is_file():
             return False, f"Не знайдено виконуваний файл хоста: {bin_p.name}"
+        if getattr(sys, "frozen", False):
+            local_host_exe = get_app_dir() / "yoinkdl_host.exe"
+            if bin_p.suffix.lower() != ".exe" or not local_host_exe.is_file():
+                return (
+                    False,
+                    "Відсутній yoinkdl_host.exe — перевірте карантин антивірусу або оновіть YoinkDL",
+                )
         expected_manifest = get_native_host_manifest_path().resolve()
         if os.path.normcase(str(m_path.resolve())) != os.path.normcase(str(expected_manifest)):
             return True, f"Підключено (інша папка: {m_path.parent.name})"
@@ -288,7 +311,13 @@ def auto_sync_native_host_if_registered(
     if not reg_exists and not manifest_local.is_file():
         return False
 
-    expected_bin = resolve_native_host_executable()
+    try:
+        expected_bin = resolve_native_host_executable()
+    except FileNotFoundError as exc:
+        if debug_log_fn is not None:
+            debug_log_fn("NATIVE_HOST", f"Автосинхронізацію пропущено: {exc}")
+        return False
+
     needs_update = False
     if os.path.normcase(reg_val_str) != os.path.normcase(str(manifest_local)):
         needs_update = True
@@ -311,6 +340,13 @@ def auto_sync_native_host_if_registered(
                 f"Автосинхронізація шляху портативної папки: ok={ok} ({msg})",
             )
         return ok
+
+    if expected_bin.suffix.lower() == ".exe":
+        stale_dev_cmd = get_app_dir() / "yoinkdl_host_dev.cmd"
+        try:
+            stale_dev_cmd.unlink(missing_ok=True)
+        except OSError:
+            pass
     return False
 
 

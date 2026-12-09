@@ -1,5 +1,5 @@
 """
-YoinkDL v11.4 — Легкий автономний Native Messaging Host (com.yoinkdl.host) для Chrome / Opera / Opera GX / Edge.
+YoinkDL v11.4.1 — Легкий автономний Native Messaging Host (com.yoinkdl.host) для Chrome / Opera / Opera GX / Edge.
 ВАЖЛИВО: Використовує ВИКЛЮЧНО стандартну бібліотеку Python та yoinkdl_shared.py
 (0 імпортів tkinter / customtkinter / webview / PIL), щоб холодний старт займав < 0.1 с.
 """
