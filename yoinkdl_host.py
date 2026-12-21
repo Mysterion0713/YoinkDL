@@ -1089,7 +1089,7 @@ def handle_command(msg: dict[str, Any], manager: StandaloneDownloadManager) -> N
             return
         if sys.platform == "win32":
             subprocess.Popen(
-                f'explorer /select,"{norm_p}"',
+                ["explorer", "/select,", norm_p],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
