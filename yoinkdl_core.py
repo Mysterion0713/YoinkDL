@@ -3797,7 +3797,7 @@ class YoinkEngine:
             return {"ok": False}
         norm = os.path.normpath(target)
         if sys.platform == "win32":
-            subprocess.Popen(f'explorer /select,"{norm}"')
+            subprocess.Popen(["explorer", "/select,", norm])
         else:
             subprocess.Popen(["xdg-open", str(Path(norm).parent)])
         return {"ok": True}
